@@ -1,5 +1,24 @@
 # Changelog
 
+
+- [SeqHasher v1.3.0b]
+    - `seqhasher`:
+        - Fixed handling of whitespace in the list of hash types (e.g., `--hash "sha1, md5"` previously produced SHA-1 twice)
+        - Options placed after file names now cause an error (previously, e.g., `seqhasher in.fa -n` wrote output to a file named `-n`)
+        - Empty sequences produce a single warning (with a count) instead of a message per sequence and hash type
+        - Detailed help is shown if `-h`/`--help` appears anywhere among the arguments; short usage is printed to the requested output
+        - Use the SHA-3 implementation from the Go standard library (hashes are unchanged)
+        - The version can be set at build time (`-ldflags "-X main.version=..."`)
+    - Tests:
+        - Simplified the test suite (standard `go test`, no global state shared between tests)
+        - Added golden hash values for all algorithms, stdin, FASTQ, CRLF, and regression tests
+    - CI:
+        - Consolidated test workflows (`go vet`, `go test -race` on Linux and macOS, `golangci-lint`)
+        - Updated GitHub Actions
+        - Added automated multi-platform release builds with GoReleaser
+    - Project:
+        - Normalized line endings (`.gitattributes`)
+
 - [SeqHasher v1.2.0](https://github.com/vmikk/seqhasher/releases/tag/1.2.0) - 2026-05-22
 [![GitHub downloads for SeqHasher v1.2.0](https://img.shields.io/github/downloads/vmikk/seqhasher/1.2.0/total.svg)](https://github.com/vmikk/seqhasher/releases/tag/1.2.0)
     - `seqhasher`:
