@@ -1,0 +1,34 @@
+# GoReleaser configuration (https://goreleaser.com)
+# Triggered by the Release workflow when a version tag is pushed
+# Local test build: goreleaser release --snapshot --clean
+version: 2
+
+project_name: seqhasher
+
+builds:
+  - main: .
+    # internal build name (avoids name clashes with the published files, see `archives`)
+    binary: seqhasher-build
+    env:
+      - CGO_ENABLED=0
+    goos: [ linux, darwin, windows ]
+    goarch: [ amd64, arm64 ]
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+# Publish plain executables (no archives).
+# Linux x86-64 binary is named `seqhasher` (as in previous releases),
+# other platforms get an `_os_arch` suffix (e.g., `seqhasher_darwin_arm64`)
+archives:
+  - formats: [ binary ]
+    name_template: >-
+      {{ .ProjectName }}{{ if not (and (eq .Os "linux") (eq .Arch "amd64")) }}_{{ .Os }}_{{ .Arch }}{{ end }}
+
+checksum:
+  name_template: "checksums.txt"
+
+# Release notes are maintained in CHANGELOG.md
+changelog:
+  disable: true
