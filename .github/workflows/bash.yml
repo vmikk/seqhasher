@@ -6,26 +6,27 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
 
   test:
     runs-on: ubuntu-latest
-    
+
     steps:
-    - uses: actions/checkout@v5
-    
+    - uses: actions/checkout@v7
+
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
-        go-version: 1.25
-        
+        go-version-file: go.mod
+
     - name: Build binary
       run: |
-        go build -v -ldflags="-w -s" -o seqhasher seqhasher.go
+        go build -v -trimpath -ldflags="-w -s" -o seqhasher .
         ls -l seqhasher
-        
+
     - name: Run tests
-      run: |
-        cd test  
-        chmod +x test2_binary.sh
-        bash test2_binary.sh
+      working-directory: test
+      run: bash test2_binary.sh

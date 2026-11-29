@@ -1,0 +1,10 @@
+version: "2"
+
+linters:
+  # default: errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - misspell
+    - unconvert
+  exclusions:
+    presets:
+      - std-error-handling

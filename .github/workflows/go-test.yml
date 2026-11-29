@@ -6,63 +6,51 @@ on:
   pull_request:
     branches: [ main ]
 
+permissions:
+  contents: read
+
 jobs:
 
   test:
-    name: Run Go Tests
-    runs-on: ubuntu-latest
-    
+    name: Vet and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-latest, macos-latest ]
+
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@v7
 
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@v7
       with:
-        go-version: '1.25'
+        go-version-file: go.mod
 
-    - name: Install dependencies
+    - name: Verify dependencies
       run: |
-        go get -v -t -d ./...
+        go mod verify
+        go mod tidy -diff
 
-    # - name: Run TestAll
-    #  run: go test -v -run TestAll
+    - name: Vet
+      run: go vet ./...
 
-    - name: Run TestParseFlags
-      run: go test -v -run TestParseFlags
+    - name: Test
+      run: go test -race -count=1 -v ./...
 
-    - name: Run TestIsValidHashType
-      run: go test -v -run TestIsValidHashType
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
 
-    - name: Run TestGetInput
-      run: go test -v -run TestGetInput
+    steps:
+    - uses: actions/checkout@v7
 
-    - name: Run TestGetOutput
-      run: go test -v -run TestGetOutput
-
-    - name: Run TestProcessSequences
-      run: go test -v -run TestProcessSequences
-
-    - name: Run TestGetHashFunc
-      run: go test -v -run TestGetHashFunc
-
-    - name: Run TestCompressedInput
-      run: go test -v -run TestCompressedInput
-
-    - name: Run TestMainFunction
-      run: go test -v -run TestMainFunction
-
-    - name: Run TestGetInputError
-      run: go test -v -run TestGetInputError
-
-    - name: Run TestGetOutputError
-      run: go test -v -run TestGetOutputError
-
-    - name: Run TestPrintUsage
-      run: go test -v -run TestPrintUsage
-
-    - name: Upload test results
-      uses: actions/upload-artifact@v4
+    - name: Set up Go
+      uses: actions/setup-go@v7
       with:
-        name: test-results
-        path: test-results
-      if: failure()
+        go-version-file: go.mod
+
+    - name: golangci-lint
+      uses: golangci/golangci-lint-action@v9
+      with:
+        version: v2.15.0
