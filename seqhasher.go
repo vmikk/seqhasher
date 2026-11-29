@@ -10,7 +10,9 @@ import (
 	"bytes"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha3"
 	"encoding/hex"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -27,17 +29,17 @@ import (
 	"github.com/vkudryk/rapidhash-go"
 	"github.com/zeebo/blake3"
 	"github.com/zeebo/xxh3"
-	"golang.org/x/crypto/sha3"
 
 	"github.com/cloudflare/circl/xof/k12"
 	"github.com/fatih/color"
 	"github.com/will-rowe/nthash"
 )
 
-const (
-	version         = "1.2.0" // Version of the program
-	defaultHashType = "sha1"  // Default hash type
-)
+// Version of the program
+// (may be overridden at build time with `-ldflags "-X main.version=x.y.z"`)
+var version = "1.2.0"
+
+const defaultHashType = "sha1" // Default hash type
 
 var supportedHashTypes = []string{"sha1", "sha3", "md5", "xxhash", "xxh3", "cityhash", "murmur3", "nthash", "blake3", "k12", "rapidhash", "rapidhash32"}
 
@@ -61,9 +63,6 @@ func main() {
 
 func run(w io.Writer) error {
 
-	// Disable sequence validation
-	seq.ValidateSeq = false
-
 	cfg, err := parseFlags()
 	if err != nil {
 		return err
@@ -81,7 +80,7 @@ func run(w io.Writer) error {
 
 	input, err := getInput(cfg.inputFileName)
 	if err != nil {
-		return fmt.Errorf("Error opening input: %v", err)
+		return fmt.Errorf("error opening input: %w", err)
 	}
 	defer input.Close()
 
@@ -89,7 +88,7 @@ func run(w io.Writer) error {
 	if cfg.outputFileName != "" && cfg.outputFileName != "-" {
 		outputFile, err := getOutput(cfg.outputFileName)
 		if err != nil {
-			return fmt.Errorf("Error opening output: %v", err)
+			return fmt.Errorf("error opening output: %w", err)
 		}
 		defer outputFile.Close()
 		output = outputFile
@@ -130,11 +129,11 @@ func parseFlags() (config, error) {
 	// silently treated as a file name (e.g., `seqhasher in.fa -n` would write to a file named "-n")
 	for _, arg := range flag.Args() {
 		if strings.HasPrefix(arg, "-") && arg != "-" {
-			return config{}, fmt.Errorf("Unexpected option %q after file name(s): options must be placed before <input_file> and [output_file]", arg)
+			return config{}, fmt.Errorf("unexpected option %q after file name(s): options must be placed before <input_file> and [output_file]", arg)
 		}
 	}
 	if flag.NArg() > 2 {
-		return config{}, fmt.Errorf("Too many arguments (%d): expected <input_file> and optional [output_file]", flag.NArg())
+		return config{}, fmt.Errorf("too many arguments (%d): expected <input_file> and optional [output_file]", flag.NArg())
 	}
 
 	cfg.inputFileName = flag.Arg(0)
@@ -144,10 +143,10 @@ func parseFlags() (config, error) {
 	for _, ht := range strings.Split(hashTypesString, ",") {
 		ht = strings.TrimSpace(ht)
 		if ht == "" {
-			return config{}, fmt.Errorf("Empty hash type in list %q. Supported types are: %s", hashTypesString, strings.Join(supportedHashTypes, ", "))
+			return config{}, fmt.Errorf("empty hash type in list %q. Supported types are: %s", hashTypesString, strings.Join(supportedHashTypes, ", "))
 		}
 		if !isValidHashType(ht) {
-			return config{}, fmt.Errorf("Invalid hash type: %s. Supported types are: %s", ht, strings.Join(supportedHashTypes, ", "))
+			return config{}, fmt.Errorf("invalid hash type: %s. Supported types are: %s", ht, strings.Join(supportedHashTypes, ", "))
 		}
 		cfg.hashTypes = append(cfg.hashTypes, ht)
 	}
@@ -253,9 +252,12 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 		cfg.noFileName = true // Skip filename for stdin unless overridden
 	}
 
+	// Disable sequence validation (any characters are allowed in sequences)
+	seq.ValidateSeq = false
+
 	reader, err := fastx.NewReaderFromIO(seq.DNA, bufio.NewReader(input), fastx.DefaultIDRegexp)
 	if err != nil {
-		return fmt.Errorf("Failed to create reader: %v", err)
+		return fmt.Errorf("failed to create reader: %w", err)
 	}
 	defer reader.Close()
 
@@ -264,10 +266,10 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 	for {
 		record, err := reader.Read()
 		if err != nil {
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				break
 			}
-			return fmt.Errorf("Error reading record: %v", err)
+			return fmt.Errorf("error reading record: %w", err)
 		}
 		// fastx pools records; FASTA reads can inherit quality from a prior FASTQ read
 		if !reader.IsFastq {
@@ -313,11 +315,11 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 
 		if cfg.headersOnly {
 			if _, err := fmt.Fprintf(writer, "%s\n", record.Name); err != nil {
-				return fmt.Errorf("Error writing header: %v", err)
+				return fmt.Errorf("error writing header: %w", err)
 			}
 		} else {
 			if _, err := writer.Write(record.Format(0)); err != nil {
-				return fmt.Errorf("Error writing record: %v", err)
+				return fmt.Errorf("error writing record: %w", err)
 			}
 		}
 	}
