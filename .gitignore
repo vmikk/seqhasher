@@ -34,3 +34,6 @@ go.work
 *.swp
 *~
 .DS_Store
+
+# GoReleaser output
+dist/
