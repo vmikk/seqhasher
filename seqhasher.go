@@ -37,7 +37,7 @@ import (
 
 // Version of the program
 // (may be overridden at build time with `-ldflags "-X main.version=x.y.z"`)
-var version = "1.2.0"
+var version = "1.3.0"
 
 const defaultHashType = "sha1" // Default hash type
 
