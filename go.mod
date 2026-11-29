@@ -13,7 +13,6 @@ require (
 	github.com/will-rowe/nthash v0.4.0
 	github.com/zeebo/blake3 v0.2.4
 	github.com/zeebo/xxh3 v1.1.0
-	golang.org/x/crypto v0.52.0
 )
 
 require (
