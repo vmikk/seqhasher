@@ -105,6 +105,8 @@ Arguments:
                    If omitted, output is sent to stdout.
 ```
 
+Note: options must be placed before the file names (e.g., `seqhasher -n input.fasta`, not `seqhasher input.fasta -n`).
+
 ### Description
 
 The tool can either read the input from a specified file or from standard input (`stdin`), 
@@ -240,17 +242,31 @@ In contrast, SHA-3 is the slowest hash function in this benchmark, generating th
 
 ### Pre-built binaries
 
-Download the latest release for your platform from the [Releases](https://github.com/vmikk/seqhasher/releases) page.
+Download the latest release for your platform from the [Releases](https://github.com/vmikk/seqhasher/releases) page. Binaries are provided for Linux, macOS, and Windows (x86-64 and ARM64):  
+`seqhasher` (Linux x86-64), `seqhasher_linux_arm64`, `seqhasher_darwin_amd64`, `seqhasher_darwin_arm64`, `seqhasher_windows_amd64.exe`, and `seqhasher_windows_arm64.exe`.  
+SHA-256 checksums are listed in `checksums.txt`.
+
+``` bash
+wget https://github.com/vmikk/seqhasher/releases/latest/download/seqhasher
+chmod +x seqhasher
+```
 
 ### Building from source
 
-Ensure you have Go 1.23 or later [installed](https://go.dev/dl/).  
-Then, to install `seqhasher` v.1.1.1 run:
+Ensure you have Go 1.26 or later [installed](https://go.dev/dl/).  
+Then, to install `seqhasher` v.1.2.0 run:
 
 ``` bash
-git clone --depth 1 --branch 1.1.1 https://github.com/vmikk/seqhasher
+git clone --depth 1 --branch 1.2.0 https://github.com/vmikk/seqhasher
 cd seqhasher
-go build -ldflags="-w -s" seqhasher.go
+go build -trimpath -ldflags="-w -s" -o seqhasher .
+```
+
+To run the tests:
+
+``` bash
+go test ./...                              # unit tests
+cd test && bash test2_binary.sh            # integration tests (requires the binary built in the repository root)
 ```
 
 ## Known issues and limitations
@@ -258,5 +274,5 @@ go build -ldflags="-w -s" seqhasher.go
 - Seqhasher does not take line wrapping in FASTA file into account (whitespace characters are stripped from the sequence before processing);
 - The tool may not work correctly with sequences containing non-ASCII characters;
 - IUPAC ambiguity codes (R,Y,S,W,K,M,B,D,H,V,N), characters denoting gaps ('-' or '.'), **and any other non-DNA characters** are handled "as is" (hash will depend on them);
-- Empty sequences return an empty hash;
+- Empty sequences return an empty hash (a single warning with the number of empty sequences is printed to stderr);
 
