@@ -125,15 +125,31 @@ func parseFlags() (config, error) {
 	}
 	flag.Parse()
 
+	// Go's flag package stops parsing at the first positional argument,
+	// so any option placed after the file names would otherwise be
+	// silently treated as a file name (e.g., `seqhasher in.fa -n` would write to a file named "-n")
+	for _, arg := range flag.Args() {
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			return config{}, fmt.Errorf("Unexpected option %q after file name(s): options must be placed before <input_file> and [output_file]", arg)
+		}
+	}
+	if flag.NArg() > 2 {
+		return config{}, fmt.Errorf("Too many arguments (%d): expected <input_file> and optional [output_file]", flag.NArg())
+	}
+
 	cfg.inputFileName = flag.Arg(0)
 	cfg.outputFileName = flag.Arg(1)
 
-	// Parse hash types
-	cfg.hashTypes = strings.Split(hashTypesString, ",")
-	for _, ht := range cfg.hashTypes {
-		if !isValidHashType(strings.TrimSpace(ht)) {
+	// Parse hash types (store trimmed names, so that e.g. "sha1, md5" works as expected)
+	for _, ht := range strings.Split(hashTypesString, ",") {
+		ht = strings.TrimSpace(ht)
+		if ht == "" {
+			return config{}, fmt.Errorf("Empty hash type in list %q. Supported types are: %s", hashTypesString, strings.Join(supportedHashTypes, ", "))
+		}
+		if !isValidHashType(ht) {
 			return config{}, fmt.Errorf("Invalid hash type: %s. Supported types are: %s", ht, strings.Join(supportedHashTypes, ", "))
 		}
+		cfg.hashTypes = append(cfg.hashTypes, ht)
 	}
 
 	return cfg, nil
@@ -162,8 +178,21 @@ func getOutput(fileName string) (io.WriteCloser, error) {
 	return os.Create(fileName)
 }
 
+// isHelpRequested reports whether -h, -help or --help is present among the command-line arguments
+func isHelpRequested() bool {
+	for _, arg := range os.Args[1:] {
+		if arg == "--" {
+			break
+		}
+		if arg == "-h" || arg == "-help" || arg == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
 func printUsage(w io.Writer) {
-	if len(os.Args) > 1 && (os.Args[1] == "-h" || os.Args[1] == "--help") {
+	if isHelpRequested() {
 		fmt.Fprintf(w, "\n%s%s%s\n",
 			color.HiGreenString("SeqHasher"),
 			color.WhiteString(" : "),
@@ -176,6 +205,7 @@ func printUsage(w io.Writer) {
 		fmt.Fprintln(w, color.WhiteString("  SeqHasher takes DNA sequences from a FASTA/FASTQ file, computes a hash digest for each sequence,"))
 		fmt.Fprintln(w, color.WhiteString("  and generates an output file with modified headers."))
 		fmt.Fprintln(w, color.WhiteString("  For input/output via stdin/stdout, use '-' instead of the file name."))
+		fmt.Fprintln(w, color.WhiteString("  Options must be placed before the file names."))
 		fmt.Fprintln(w, color.HiCyanString("\nOptions:"))
 		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-o"), color.HiMagentaString("--headersonly"), color.WhiteString("  Output only sequence headers, excluding the sequences themselves"))
 		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-H"), color.HiMagentaString("--hash <type1,type2,...>"), color.WhiteString("Hash algorithm(s): sha1 (default), sha3, md5, xxhash, xxh3, cityhash, murmur3, nthash, blake3, k12, rapidhash, rapidhash32"))
@@ -199,10 +229,15 @@ func printUsage(w io.Writer) {
 		fmt.Fprintf(w, "SeqHasher v%s\n", version)
 		fmt.Fprintf(w, "Usage: %s [options] <input_file> [output_file]\n", os.Args[0])
 		fmt.Fprintf(w, "Options:\n")
+		// flag.PrintDefaults writes to the FlagSet output (stderr by default), redirect it to w
+		prevOutput := flag.CommandLine.Output()
+		flag.CommandLine.SetOutput(w)
 		flag.PrintDefaults()
+		flag.CommandLine.SetOutput(prevOutput)
 		fmt.Fprintf(w, "\nSupported hash types: %s\n", strings.Join(supportedHashTypes, ", "))
 		fmt.Fprintf(w, "If input_file is '-' or omitted, reads from stdin.\n")
 		fmt.Fprintf(w, "If output_file is '-' or omitted, writes to stdout.\n")
+		fmt.Fprintf(w, "Options must be placed before file names.\n")
 		fmt.Fprintf(w, "\nFor more detailed help, use -h or --help.\n")
 	}
 }
@@ -223,6 +258,8 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 		return fmt.Errorf("Failed to create reader: %v", err)
 	}
 	defer reader.Close()
+
+	var emptyRecords int // number of records with empty sequences
 
 	for {
 		record, err := reader.Read()
@@ -251,8 +288,11 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 		}
 		record.Seq.Seq = seq // Update the sequence in-place
 
-		// Compute hashes
+		// Compute hashes (empty sequences get empty hash fields)
 		hashes := make([]string, 0, len(cfg.hashTypes))
+		if len(seq) == 0 {
+			emptyRecords++
+		}
 		for _, hashType := range cfg.hashTypes {
 			hashFunc := getHashFunc(hashType)
 			hashes = append(hashes, hashFunc(seq))
@@ -282,15 +322,23 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 		}
 	}
 
+	if emptyRecords > 0 {
+		log.Printf("Warning: %d record(s) with empty sequence found; their hash fields are left empty", emptyRecords)
+	}
+
 	return writer.Flush()
 }
 
 // getHashFunc returns a function that takes a byte slice and returns a hex string
 // of the hash based on the specified hash type.
+// For empty input, the returned function returns an empty string.
+// The hash type must be one of `supportedHashTypes` (validated in `parseFlags`).
 func getHashFunc(hashType string) func([]byte) string {
+	if !isValidHashType(hashType) {
+		panic(fmt.Sprintf("getHashFunc: unsupported hash type %q", hashType))
+	}
 	return func(data []byte) string {
 		if len(data) == 0 {
-			log.Printf("Error: Empty DNA sequence provided, resulting in an empty hash.")
 			return ""
 		}
 
@@ -339,11 +387,10 @@ func getHashFunc(hashType string) func([]byte) string {
 			return fmt.Sprintf("%016x", hash)
 		case "rapidhash32":
 			h64 := rapidhash.Hash(data)
-			h32 := uint32(h64) ^ uint32(h64>>32)   // Fold to 32-bit
+			h32 := uint32(h64) ^ uint32(h64>>32) // Fold to 32-bit
 			return fmt.Sprintf("%08x", h32)
-		default: // Default to SHA1
-			hash := sha1.Sum(data)
-			return hex.EncodeToString(hash[:])
+		default: // Unreachable (hash type is validated above)
+			panic(fmt.Sprintf("getHashFunc: unsupported hash type %q", hashType))
 		}
 	}
 }
