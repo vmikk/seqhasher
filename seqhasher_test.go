@@ -2,10 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
+	"log"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -15,60 +19,51 @@ import (
 
 const (
 	testFastaPath = "./test/test.fasta"
+	// Content of testFastaPath (and its compressed versions)
 	testSequences = ">seq1\nACTG\n>seq1_lowercase\nactg\n>seq2\nTGCA\n"
-
-	// ANSI color codes
-	colorRed    = "\033[31m"
-	colorGreen  = "\033[32m"
-	colorYellow = "\033[33m"
-	colorReset  = "\033[0m"
 )
 
-func colorize(color, message string) string {
-	return color + message + colorReset
+// setArgs replaces os.Args and the global FlagSet for the duration of a test
+func setArgs(t *testing.T, args ...string) {
+	t.Helper()
+	oldArgs, oldCommandLine, oldUsage := os.Args, flag.CommandLine, flag.Usage
+	t.Cleanup(func() {
+		os.Args, flag.CommandLine, flag.Usage = oldArgs, oldCommandLine, oldUsage
+	})
+	os.Args = args
+	flag.CommandLine = flag.NewFlagSet(args[0], flag.ContinueOnError)
 }
 
-type testLogger struct {
-	t *testing.T
-}
-
-func (l *testLogger) Logf(format string, args ...interface{}) {
-	l.t.Logf(format, args...)
-	l.t.Helper()
-}
-
-func (l *testLogger) Errorf(format string, args ...interface{}) {
-	l.t.Helper()
-	l.t.Errorf("%s", colorize(colorRed, fmt.Sprintf(format, args...)))
-}
-
-func (l *testLogger) Fatalf(format string, args ...interface{}) {
-	l.t.Helper()
-	l.t.Fatalf("%s", colorize(colorRed, fmt.Sprintf(format, args...)))
-}
-
-func runTest(t *testing.T, name string, testFunc func(*testing.T)) {
-	t.Run(name, func(t *testing.T) {
-		logger := &testLogger{t}
-		logger.Logf(colorize(colorYellow, "Running test case: %s"), name)
-		testFunc(t)
-		if t.Failed() {
-			logger.Logf(colorize(colorRed, "Test case failed: %s"), name)
-			// Print the test name to stderr to ensure it's captured
-			fmt.Fprintf(os.Stderr, colorize(colorRed, "FAIL: %s\n"), name)
-		} else {
-			logger.Logf(colorize(colorGreen, "Test case passed: %s"), name)
-		}
+// setStdin replaces os.Stdin with a file containing the given data for the duration of a test
+func setStdin(t *testing.T, data string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "stdin.fasta")
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStdin := os.Stdin
+	os.Stdin = f
+	t.Cleanup(func() {
+		os.Stdin = oldStdin
+		_ = f.Close()
 	})
 }
 
+// process runs processSequences on the input string and returns the output
+func process(t *testing.T, input string, cfg config) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := processSequences(strings.NewReader(input), &out, cfg); err != nil {
+		t.Fatalf("processSequences() unexpected error: %v", err)
+	}
+	return out.String()
+}
+
 func TestParseFlags(t *testing.T) {
-	oldArgs := os.Args
-	defer func() { os.Args = oldArgs }()
-
-	oldFlagCommandLine := flag.CommandLine
-	defer func() { flag.CommandLine = oldFlagCommandLine }()
-
 	tests := []struct {
 		name           string
 		args           []string
@@ -79,10 +74,7 @@ func TestParseFlags(t *testing.T) {
 			name: "Default settings",
 			args: []string{"cmd", "input.fasta"},
 			expected: config{
-				headersOnly:   false,
 				hashTypes:     []string{"sha1"},
-				noFileName:    false,
-				caseSensitive: false,
 				inputFileName: "input.fasta",
 			},
 		},
@@ -99,6 +91,19 @@ func TestParseFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "Shorthand flags",
+			args: []string{"cmd", "-o", "-H", "blake3", "-n", "-c", "-f", "sample", "-", "-"},
+			expected: config{
+				headersOnly:    true,
+				hashTypes:      []string{"blake3"},
+				noFileName:     true,
+				caseSensitive:  true,
+				nameOverride:   "sample",
+				inputFileName:  "-",
+				outputFileName: "-",
+			},
+		},
+		{
 			name: "Multiple hash types",
 			args: []string{"cmd", "-hash", "sha1,xxhash", "input.fasta"},
 			expected: config{
@@ -107,884 +112,616 @@ func TestParseFlags(t *testing.T) {
 			},
 		},
 		{
+			name: "Version",
+			args: []string{"cmd", "--version"},
+			expected: config{
+				hashTypes:   []string{"sha1"},
+				showVersion: true,
+			},
+		},
+		{
 			name:           "Invalid hash type",
 			args:           []string{"cmd", "-hash", "invalid,sha1", "input.fasta"},
-			expectedErrMsg: "Invalid hash type: invalid. Supported types are: sha1, sha3, md5, xxhash, xxh3, cityhash, murmur3, nthash, blake3, k12, rapidhash, rapidhash32",
+			expectedErrMsg: "invalid hash type: invalid. Supported types are: sha1, sha3, md5, xxhash, xxh3, cityhash, murmur3, nthash, blake3, k12, rapidhash, rapidhash32",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-			os.Args = tt.args
-
+			setArgs(t, tt.args...)
 			cfg, err := parseFlags()
 
 			if tt.expectedErrMsg != "" {
 				if err == nil {
-					t.Errorf("Expected error, got nil")
-				} else if err.Error() != tt.expectedErrMsg {
-					t.Errorf("Expected error message %q, got %q", tt.expectedErrMsg, err.Error())
+					t.Fatalf("expected error %q, got nil", tt.expectedErrMsg)
 				}
-			} else {
-				if err != nil {
-					t.Errorf("Unexpected error: %v", err)
+				if err.Error() != tt.expectedErrMsg {
+					t.Errorf("error = %q, want %q", err.Error(), tt.expectedErrMsg)
 				}
-				if !reflect.DeepEqual(cfg, tt.expected) {
-					t.Errorf("parseFlags() = %v, want %v", cfg, tt.expected)
-					failedTests = append(failedTests, "ParseFlags/"+tt.name)
-				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(cfg, tt.expected) {
+				t.Errorf("parseFlags() = %+v, want %+v", cfg, tt.expected)
 			}
 		})
 	}
 }
 
-// Check if the hash type validation works correctly
 func TestIsValidHashType(t *testing.T) {
-	logger := &testLogger{t}
-	tests := []struct {
-		hashType string
-		want     bool
-	}{
-		{"sha1", true},
-		{"sha3", true},
-		{"md5", true},
-		{"xxhash", true},
-		{"xxh3", true},
-		{"cityhash", true},
-		{"murmur3", true},
-		{"nthash", true},
-		{"blake3", true},
-		{"k12", true},
-		{"rapidhash", true},
-		{"rapidhash32", true},
-		{"invalid", false},
-		{"", false},
+	for _, ht := range supportedHashTypes {
+		if !isValidHashType(ht) {
+			t.Errorf("isValidHashType(%q) = false, want true", ht)
+		}
 	}
-
-	for _, tt := range tests {
-		runTest(t, tt.hashType, func(t *testing.T) {
-			logger.Logf(colorize(colorYellow, "Testing hash type: %s"), tt.hashType)
-			if got := isValidHashType(tt.hashType); got != tt.want {
-				t.Errorf("isValidHashType(%q) = %v, want %v", tt.hashType, got, tt.want)
-			}
-		})
+	for _, ht := range []string{"invalid", "", "SHA1", " sha1", "sha256"} {
+		if isValidHashType(ht) {
+			t.Errorf("isValidHashType(%q) = true, want false", ht)
+		}
 	}
 }
 
-// Test if the input file is correctly handled
 func TestGetInput(t *testing.T) {
-	logger := &testLogger{t}
-	tests := []struct {
-		name     string
-		fileName string
-		wantErr  bool
-	}{
-		{"Stdin", "-", false},
-		{"Existing file", testFastaPath, false},
-		{"Non-existent file", "nonexistent.fasta", true},
-	}
-
-	for _, tt := range tests {
-		runTest(t, tt.name, func(t *testing.T) {
-			logger.Logf(colorize(colorYellow, "Testing input: %s"), tt.name)
-			input, err := getInput(tt.fileName)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("getInput() error = %v, wantErr %v", err, tt.wantErr)
-			} else if !tt.wantErr && input == nil {
-				t.Errorf("getInput() returned nil, want non-nil")
-			}
-			if input != nil {
-				input.Close()
-			}
-		})
-	}
-	// defer os.Remove("nonexistent.fasta")
-}
-
-// Test if the output file is correctly handled
-func TestGetOutput(t *testing.T) {
-	logger := &testLogger{t}
-	tests := []struct {
-		name     string
-		fileName string
-		wantErr  bool
-	}{
-		{"New file", "test_output.fasta", false},
-	}
-
-	for _, tt := range tests {
-		runTest(t, tt.name, func(t *testing.T) {
-			logger.Logf(colorize(colorYellow, "Testing output: %s"), tt.name)
-			output, err := getOutput(tt.fileName)
-			if (err != nil) != tt.wantErr {
-				t.Errorf("getOutput() error = %v, wantErr %v", err, tt.wantErr)
-			} else if !tt.wantErr && output == nil {
-				t.Errorf("getOutput() returned nil, want non-nil")
-			}
-			if output != nil {
-				output.Close()
-			}
-			if tt.fileName != "-" {
-				os.Remove(tt.fileName)
-			}
-		})
-	}
-
-	// Test stdout separately
-	t.Run("Stdout", func(t *testing.T) {
-		output, err := getOutput("-")
+	t.Run("Stdin", func(t *testing.T) {
+		input, err := getInput("-")
 		if err != nil {
-			t.Errorf("getOutput(\"-\") returned unexpected error: %v", err)
+			t.Fatalf("unexpected error: %v", err)
 		}
-		if output != os.Stdout {
-			t.Errorf("getOutput(\"-\") did not return os.Stdout")
+		if input != os.Stdin {
+			t.Errorf(`getInput("-") did not return os.Stdin`)
 		}
-		// Don't close os.Stdout
+	})
+
+	t.Run("Existing file", func(t *testing.T) {
+		input, err := getInput(testFastaPath)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		defer func() { _ = input.Close() }()
+		data, err := io.ReadAll(input)
+		if err != nil {
+			t.Fatalf("failed to read input: %v", err)
+		}
+		if string(data) != testSequences {
+			t.Errorf("unexpected content of %s: %q", testFastaPath, data)
+		}
+	})
+
+	t.Run("Non-existent file", func(t *testing.T) {
+		_, err := getInput(filepath.Join(t.TempDir(), "nonexistent.fasta"))
+		if !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("expected fs.ErrNotExist, got %v", err)
+		}
 	})
 }
 
-// Test if the sequence processing works correctly
+func TestGetOutput(t *testing.T) {
+	t.Run("Stdout", func(t *testing.T) {
+		output, err := getOutput("-")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if output != os.Stdout {
+			t.Errorf(`getOutput("-") did not return os.Stdout`)
+		}
+	})
+
+	t.Run("New file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "out.fasta")
+		output, err := getOutput(path)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if err := output.Close(); err != nil {
+			t.Fatalf("failed to close output: %v", err)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("output file was not created: %v", err)
+		}
+	})
+
+	t.Run("Directory", func(t *testing.T) {
+		if _, err := getOutput(t.TempDir()); err == nil {
+			t.Error("expected an error when writing to a directory, got nil")
+		}
+	})
+}
+
 func TestProcessSequences(t *testing.T) {
-	logger := &testLogger{t}
 	tests := []struct {
 		name     string
+		input    string
 		cfg      config
 		expected string
 	}{
 		{
-			name: "Default settings",
-			cfg: config{
-				hashTypes:     []string{"sha1"},
-				noFileName:    false,
-				caseSensitive: false,
-				inputFileName: "test.fasta",
-			},
+			name:  "Default settings",
+			input: testSequences,
+			cfg:   config{hashTypes: []string{"sha1"}, inputFileName: "test.fasta"},
 			expected: ">test.fasta;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n" +
 				">test.fasta;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1_lowercase\nACTG\n" +
 				">test.fasta;e3da52abc8fbdb38b113a187ed0ac763fa86d1d4;seq2\nTGCA\n",
 		},
 		{
-			name: "Headers only",
-			cfg: config{
-				headersOnly:   true,
-				hashTypes:     []string{"md5"},
-				noFileName:    true,
-				caseSensitive: false,
-				inputFileName: "test.fasta",
-			},
+			name:  "Headers only",
+			input: testSequences,
+			cfg:   config{headersOnly: true, hashTypes: []string{"md5"}, noFileName: true, inputFileName: "test.fasta"},
 			expected: "86bfb9f78dd8b6cd35962bb7324fdbf8;seq1\n" +
 				"86bfb9f78dd8b6cd35962bb7324fdbf8;seq1_lowercase\n" +
 				"5c15f97a88433c48f8bf76745d9da437;seq2\n",
 		},
 		{
-			name: "ntHash",
-			cfg: config{
-				hashTypes:     []string{"nthash"},
-				noFileName:    false,
-				caseSensitive: false,
-				inputFileName: "test.fasta",
-			},
+			name:  "ntHash",
+			input: testSequences,
+			cfg:   config{hashTypes: []string{"nthash"}, inputFileName: "test.fasta"},
 			expected: ">test.fasta;508876b331232519;seq1\nACTG\n" +
 				">test.fasta;508876b331232519;seq1_lowercase\nACTG\n" +
 				">test.fasta;95cecc5106c8fccd;seq2\nTGCA\n",
 		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			logger.Logf(colorize(colorYellow, "Testing processSequences: %s"), tt.name)
-			input := strings.NewReader(testSequences)
-			output := &bytes.Buffer{}
-			processSequences(input, output, tt.cfg)
-			got := output.String()
-			if got != tt.expected {
-				t.Errorf("\nProcessSequences failed for %s\nConfig: %+v\nGot:\n%s\nWant:\n%s",
-					tt.name, tt.cfg, got, tt.expected)
-				failedTests = append(failedTests, "ProcessSequences/"+tt.name)
-			}
-		})
-	}
-}
-
-// Verify that each hash function produces the expected output
-func TestGetHashFunc(t *testing.T) {
-	logger := &testLogger{t}
-	testData := []byte("ACTG")
-	tests := []struct {
-		hashType string
-		expected string
-	}{
-		{"sha1", "65c89f59d38cdbf90dfaf0b0a6884829df8396b0"},
-		{"sha3", "01eb915e4d8b6d44d0432c12dfdb949c1da1f37c295a653b8761a1e46ed2d76cb0c297d612af809b9691d341cad536df912cbba6e95a93380cdc9f545d9bfdcc"},
-		{"md5", "86bfb9f78dd8b6cd35962bb7324fdbf8"},
-		{"xxhash", "704b34bf20faedf2"},
-		{"xxh3", "623952c8b43f0072"},
-		{"cityhash", "7ee08b0605f909cf400644ddb3b8b80b"},
-		{"murmur3", "da48f168029d0eff17c81eff7624a72f"},
-		{"nthash", "508876b331232519"},
-		{"blake3", "fe31e49d18b8883e7167198f770b98bba33b533cc12a9bb63ab264e5b70a347a"},
-		{"k12", "9985653b7671edf4d1194c22886e3d1324c5ab28768c83e684387aea98c39ca0bceef0014d42ef5a3021b0686c5377529796e36401de254c977e14d59ca9d64ae567d568cd0f63f022a37b9678ac329d874860182f9e20fef9adeb0d3057c93b4f36386234798acfb94f469bee78baac64911e5ae1294db2b86aea32c5b3be12"},
-		{"rapidhash", "e5ba56a5fa8a1dcf"},
-		{"rapidhash32", "1f304b6a"},
-	}
-
-	for _, tt := range tests {
-		runTest(t, tt.hashType, func(t *testing.T) {
-			logger.Logf(colorize(colorYellow, "Testing hash function: %s"), tt.hashType)
-			hashFunc := getHashFunc(tt.hashType)
-			got := hashFunc(testData)
-			if got != tt.expected {
-				t.Errorf("\nHash function %s failed\nInput: %s\nGot:  %s\nWant: %s",
-					tt.hashType, testData, got, tt.expected)
-			}
-		})
-	}
-}
-
-// Test if the output of compressed input files matches the output of the non-compressed input
-func TestCompressedInput(t *testing.T) {
-	logger := &testLogger{t}
-	// Define the non-compressed input
-	nonCompressedInput := "test.fasta"
-	expectedOutput := "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\n" +
-		"65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1_lowercase\n" +
-		"e3da52abc8fbdb38b113a187ed0ac763fa86d1d4;seq2\n"
-
-	// List of compressed files to test
-	compressedFiles := []string{
-		"./test/test.fasta.gz",
-		"./test/test.fasta.bz2",
-		"./test/test.fasta.xz",
-		"./test/test.fasta.zst",
-	}
-
-	// Test non-compressed input
-	t.Run("NonCompressed", func(t *testing.T) {
-		logger.Logf(colorize(colorYellow, "Testing non-compressed input: %s"), nonCompressedInput)
-		input := strings.NewReader(testSequences)
-		output := &bytes.Buffer{}
-		processSequences(input, output, config{
-			hashTypes:     []string{"sha1"},
-			noFileName:    true,
-			headersOnly:   true,
-			caseSensitive: false,
-			inputFileName: nonCompressedInput,
-		})
-		got := output.String()
-		if got != expectedOutput {
-			t.Errorf("\nProcessSequences failed for %s\nGot:\n%s\nWant:\n%s",
-				nonCompressedInput, got, expectedOutput)
-			failedTests = append(failedTests, "ProcessSequences/NonCompressed")
-		}
-	})
-
-	// Test each compressed input
-	for _, fileName := range compressedFiles {
-		t.Run(fileName, func(t *testing.T) {
-			logger.Logf(colorize(colorYellow, "Testing compressed input: %s"), fileName)
-			input, err := getInput(fileName)
-			if err != nil {
-				t.Errorf("getInput() error = %v", err)
-				return
-			}
-			defer input.Close()
-
-			output := &bytes.Buffer{}
-			processSequences(input, output, config{
-				hashTypes:     []string{"sha1"},
-				noFileName:    true,
-				headersOnly:   true,
-				caseSensitive: false,
-				inputFileName: fileName,
-			})
-			got := output.String()
-			if got != expectedOutput {
-				t.Errorf("\nProcessSequences failed for %s\nGot:\n%s\nWant:\n%s",
-					fileName, got, expectedOutput)
-				failedTests = append(failedTests, "ProcessSequences/"+fileName)
-			}
-		})
-	}
-}
-
-// Run the tests
-// + set up a test FASTA file if it doesn't exist
-func TestMain(m *testing.M) {
-	fmt.Println(colorize(colorYellow, "Setting up test environment..."))
-
-	if _, err := os.Stat(testFastaPath); os.IsNotExist(err) {
-		err := os.WriteFile(testFastaPath, []byte(testSequences), 0644)
-		if err != nil {
-			fmt.Println(colorize(colorRed, "Failed to create test FASTA file"))
-			os.Exit(1)
-		}
-		fmt.Printf(colorize(colorGreen, "Created test FASTA file: %s\n"), testFastaPath)
-	} else {
-		fmt.Printf(colorize(colorGreen, "Using existing test FASTA file: %s\n"), testFastaPath)
-	}
-
-	fmt.Println(colorize(colorYellow, "Running tests..."))
-
-	// Run tests with a custom test function
-	exitCode := m.Run()
-
-	// Check for test failures
-	if exitCode != 0 {
-		fmt.Println(colorize(colorRed, "Some tests failed. Failed tests:"))
-		for _, test := range failedTests {
-			fmt.Println(colorize(colorRed, "- "+test))
-		}
-	} else {
-		fmt.Println(colorize(colorGreen, "All tests passed!"))
-	}
-
-	os.Exit(exitCode)
-}
-
-// Global variables
-var (
-	failedTests []string // Global slice to store names of failed tests
-	silentMode  bool     // Flag to control output in tests
-)
-
-// Initialize global variables
-func init() {
-	failedTests = make([]string, 0)
-	silentMode = false
-}
-
-// TestAll runs all tests and captures failures
-func TestAll(t *testing.T) {
-	// Set silent mode for the duration of TestAll
-	silentMode = true
-	defer func() { silentMode = false }()
-
-	// Save original stdout
-	oldStdout := os.Stdout
-
-	// Create a pipe to capture stdout
-	r, w, _ := os.Pipe()
-	os.Stdout = w
-
-	// Create a channel to coordinate output restoration
-	done := make(chan bool)
-
-	// Start a goroutine to handle the piped output
-	go func() {
-		_, _ = io.Copy(io.Discard, r)
-		done <- true
-	}()
-
-	tests := []struct {
-		name     string
-		testFunc func(*testing.T)
-	}{
-		{"ParseFlags", TestParseFlags},
-		{"IsValidHashType", TestIsValidHashType},
-		{"GetInput", TestGetInput},
-		{"GetOutput", TestGetOutput},
-		{"ProcessSequences", TestProcessSequences},
-		{"GetHashFunc", TestGetHashFunc},
-		{"CompressedInput", TestCompressedInput},
-		{"MainFunction", TestMainFunction},
-		{"GetInputError", TestGetInputError},
-		{"GetOutputError", TestGetOutputError},
-		{"PrintUsage", TestPrintUsage},
-		{"ProcessSequencesReaderCreationFailure", TestProcessSequencesReaderCreationFailure},
-		{"ProcessSequencesInvalidSequence", TestProcessSequencesInvalidSequence},
-		{"ProcessFastaAfterFastq", TestProcessFastaAfterFastq},
-		{"ProcessFASTQSequences", TestProcessFASTQSequences},
-		{"FlagUsage", TestFlagUsage},
-	}
-
-	// Write directly to the original stdout for our test output
-	fmt.Fprintf(oldStdout, "%s\n", colorize(colorYellow, "Running all test suites:"))
-
-	// Run each test
-	for _, tt := range tests {
-		testName := tt.name
-		t.Run(testName, func(t *testing.T) {
-			fmt.Fprintf(oldStdout, "%s %s\n",
-				colorize(colorYellow, "▶"),
-				colorize(colorYellow, "Running test suite: "+testName))
-
-			// Temporarily restore stdout for the test's own output capture
-			os.Stdout = w
-
-			// Run the actual test
-			tt.testFunc(t)
-
-			if !t.Failed() {
-				fmt.Fprintf(oldStdout, "%s %s\n",
-					colorize(colorGreen, "✓"),
-					colorize(colorGreen, "Test suite passed: "+testName))
-			} else {
-				fmt.Fprintf(oldStdout, "%s %s\n",
-					colorize(colorRed, "✗"),
-					colorize(colorRed, "Test suite failed: "+testName))
-				failedTests = append(failedTests, testName)
-			}
-		})
-	}
-
-	// Restore stdout
-	w.Close()
-	<-done
-	os.Stdout = oldStdout
-	r.Close()
-
-	// Print final summary
-	if len(failedTests) > 0 {
-		fmt.Fprintf(oldStdout, "\n%s\n", colorize(colorRed, "Some test suites failed:"))
-		for _, test := range failedTests {
-			fmt.Fprintf(oldStdout, "%s\n", colorize(colorRed, "- "+test))
-		}
-	} else {
-		fmt.Fprintf(oldStdout, "\n%s\n", colorize(colorGreen, "All test suites passed!"))
-	}
-}
-
-func TestMainFunction(t *testing.T) {
-	// Capture and discard output if in silent mode
-	var stdout *os.File
-	var w, r *os.File
-	if silentMode {
-		var err error
-		stdout = os.Stdout
-		r, w, err = os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		os.Stdout = w
-	}
-
-	tests := []struct {
-		name           string
-		args           []string
-		expectedOutput string
-		expectedError  string
-	}{
 		{
-			name:           "Version flag",
-			args:           []string{"cmd", "-version"},
-			expectedOutput: fmt.Sprintf("SeqHasher %s\n", version),
+			name:  "Case-sensitive",
+			input: testSequences,
+			cfg:   config{headersOnly: true, hashTypes: []string{"sha1"}, noFileName: true, caseSensitive: true},
+			expected: "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\n" +
+				"80a8d5427ee0f280d9d7ec809b7184e12959b85b;seq1_lowercase\n" +
+				"e3da52abc8fbdb38b113a187ed0ac763fa86d1d4;seq2\n",
 		},
 		{
-			name:           "No input file",
-			args:           []string{"cmd"},
-			expectedOutput: "Usage:", // Just check for the beginning of usage info
+			name:     "Multiple hash types and name override",
+			input:    ">seq1\nACTG\n",
+			cfg:      config{hashTypes: []string{"sha1", "xxhash"}, inputFileName: "test.fasta", nameOverride: "sample"},
+			expected: ">sample;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;704b34bf20faedf2;seq1\nACTG\n",
 		},
 		{
-			name:          "Non-existent input file",
-			args:          []string{"cmd", "nonexistent_file.fasta"},
-			expectedError: "Error opening input: open nonexistent_file.fasta: no such file or directory",
+			name:     "Stdin input omits file name",
+			input:    ">seq1\nACTG\n",
+			cfg:      config{hashTypes: []string{"sha1"}, inputFileName: "-"},
+			expected: ">65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n",
 		},
 		{
-			name:           "Valid input file",
-			args:           []string{"cmd", testFastaPath},
-			expectedOutput: ";seq1\n", // Check for processed sequence
+			name:     "Stdin input with name override",
+			input:    ">seq1\nACTG\n",
+			cfg:      config{hashTypes: []string{"sha1"}, inputFileName: "-", nameOverride: "sample"},
+			expected: ">sample;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n",
 		},
 		{
-			name:           "Output to file",
-			args:           []string{"cmd", testFastaPath, "test_output.fasta"},
-			expectedOutput: "", // Output will be written to file instead of buffer
+			name:     "Header description is preserved",
+			input:    ">seq1 sample=A1 len=4\nACTG\n",
+			cfg:      config{headersOnly: true, hashTypes: []string{"sha1"}, noFileName: true},
+			expected: "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1 sample=A1 len=4\n",
 		},
 		{
-			name:          "Output to invalid directory",
-			args:          []string{"cmd", testFastaPath, "/nonexistent/directory/output.fasta"},
-			expectedError: "Error opening output: open /nonexistent/directory/output.fasta: no such file or directory",
+			name:     "Multi-line sequence and CRLF line endings",
+			input:    ">seq1\r\nAC\r\nTG\r\n>seq2\r\nTGCA\r\n",
+			cfg:      config{hashTypes: []string{"sha1"}, noFileName: true},
+			expected: ">65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n>e3da52abc8fbdb38b113a187ed0ac763fa86d1d4;seq2\nTGCA\n",
+		},
+		{
+			name:     "Whitespace within sequence",
+			input:    ">seq1\nAC TG \n>seq2\nAC\tTG\n",
+			cfg:      config{headersOnly: true, hashTypes: []string{"sha1"}, noFileName: true},
+			expected: "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\n65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq2\n",
+		},
+		{
+			name:     "Non-DNA characters (no validation)",
+			input:    ">seq1\nACTGINVALID\n",
+			cfg:      config{hashTypes: []string{"sha1"}, inputFileName: "test.fasta"},
+			expected: ">test.fasta;3e06752b63358c1a14c4c364513cbc2250674bb8;seq1\nACTGINVALID\n",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Reset flags before each test
-			flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-
-			// Set up arguments
-			oldArgs := os.Args
-			os.Args = tt.args
-
-			// Prepare a buffer to capture output
-			var buf bytes.Buffer
-
-			// Call run() with our buffer
-			err := run(&buf)
-
-			// Restore arguments
-			os.Args = oldArgs
-
-			// Check error
-			if tt.expectedError != "" {
-				if err == nil || err.Error() != tt.expectedError {
-					t.Errorf("Expected error %q, got %v", tt.expectedError, err)
-				}
-			} else if err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-
-			// For the "Output to file" test, verify the file contents
-			if tt.name == "Output to file" {
-				// Read the output file
-				content, err := os.ReadFile("test_output.fasta")
-				if err != nil {
-					t.Errorf("Failed to read output file: %v", err)
-				} else {
-					// Verify file contains expected content
-					if !strings.Contains(string(content), ";seq1\n") {
-						t.Errorf("Output file doesn't contain expected content")
-					}
-				}
-				// Clean up the output file
-				os.Remove("test_output.fasta")
-			}
-
-			// Check buffer output for non-file output tests
-			if tt.expectedOutput != "" {
-				output := buf.String()
-				if !strings.Contains(output, tt.expectedOutput) {
-					t.Errorf("Expected output to contain %q, got %q", tt.expectedOutput, output)
-				}
+			if got := process(t, tt.input, tt.cfg); got != tt.expected {
+				t.Errorf("config: %+v\ngot:\n%s\nwant:\n%s", tt.cfg, got, tt.expected)
 			}
 		})
 	}
-
-	// Restore stdout if in silent mode
-	if silentMode {
-		w.Close()
-		os.Stdout = stdout
-		io.Copy(io.Discard, r)
-		r.Close()
-	}
-}
-
-func TestGetInputError(t *testing.T) {
-	_, err := getInput("nonexistent_file.txt")
-	if err == nil {
-		t.Error("Expected an error for nonexistent file, got nil")
-	}
-}
-
-func TestGetOutputError(t *testing.T) {
-	// Create a directory to test writing to a directory (which should fail)
-	err := os.Mkdir("testdir", 0755)
-	if err != nil {
-		t.Fatalf("Failed to create test directory: %v", err)
-	}
-	defer os.RemoveAll("testdir")
-
-	_, err = getOutput("testdir")
-	if err == nil {
-		t.Error("Expected an error when trying to write to a directory, got nil")
-	}
-}
-
-func TestPrintUsage(t *testing.T) {
-	// Capture and discard output if in silent mode
-	var stdout *os.File
-	var w, r *os.File
-	if silentMode {
-		var err error
-		stdout = os.Stdout
-		r, w, err = os.Pipe()
-		if err != nil {
-			t.Fatal(err)
-		}
-		os.Stdout = w
-	}
-
-	runTest(t, "PrintUsage", func(t *testing.T) {
-		logger := &testLogger{t}
-		logger.Logf("%s", colorize(colorYellow, "Testing printUsage function"))
-
-		// Test regular usage
-		t.Run("RegularUsage", func(t *testing.T) {
-			// Save old args and restore after test
-			oldArgs := os.Args
-			os.Args = []string{"seqhasher"}
-			defer func() { os.Args = oldArgs }()
-
-			var buf bytes.Buffer
-			printUsage(&buf)
-			output := buf.String()
-
-			// Check for expected content in regular usage
-			expectedStrings := []string{
-				"SeqHasher v",
-				"Usage: seqhasher [options]",
-				"Options:",
-				"Supported hash types:",
-				"If input_file is '-' or omitted, reads from stdin",
-			}
-
-			for _, str := range expectedStrings {
-				if !strings.Contains(output, str) {
-					t.Errorf("Expected usage output to contain '%s', but it was not found\nGot:\n%s", str, output)
-				}
-			}
-		})
-
-		// Test detailed help
-		t.Run("DetailedHelp", func(t *testing.T) {
-			// Save old args and restore after test
-			oldArgs := os.Args
-			os.Args = []string{"seqhasher", "--help"}
-			defer func() { os.Args = oldArgs }()
-
-			var buf bytes.Buffer
-			printUsage(&buf)
-			output := buf.String()
-
-			// Check for expected content in detailed help
-			expectedStrings := []string{
-				"SeqHasher",
-				"DNA Sequence Hashing Tool",
-				"version:",
-				"Usage:",
-				"Overview:",
-				"Options:",
-				"Arguments:",
-				"Examples:",
-				"https://github.com/vmikk/seqhasher",
-			}
-
-			for _, str := range expectedStrings {
-				if !strings.Contains(output, str) {
-					t.Errorf("Expected detailed help to contain '%s', but it was not found\nGot:\n%s", str, output)
-				}
-			}
-		})
-	})
-
-	// Restore stdout if in silent mode
-	if silentMode {
-		w.Close()
-		os.Stdout = stdout
-		io.Copy(io.Discard, r)
-		r.Close()
-	}
-}
-
-// failingReader is a custom io.Reader that always returns a simple string
-type failingReader struct{}
-
-func (fr failingReader) Read(p []byte) (n int, err error) {
-	copy(p, "invalid input")
-	return len("invalid input"), io.EOF
-}
-
-func TestProcessSequencesReaderCreationFailure(t *testing.T) {
-	runTest(t, "ProcessSequencesReaderCreationFailure", func(t *testing.T) {
-		logger := &testLogger{t}
-		logger.Logf("%s", colorize(colorYellow, "Testing processSequences with reader creation failure"))
-
-		input := failingReader{}
-		output := &bytes.Buffer{}
-		cfg := config{
-			hashTypes:     []string{"sha1"},
-			noFileName:    false,
-			caseSensitive: false,
-			inputFileName: "test.fasta",
-		}
-
-		err := processSequences(input, output, cfg)
-
-		if err == nil {
-			t.Error("Expected an error, but got nil")
-		} else if !strings.Contains(err.Error(), "fastx: invalid FASTA/Q format") {
-			t.Errorf("Expected error message to contain 'fastx: invalid FASTA/Q format', but got: %v", err)
-		}
-	})
-}
-
-func TestProcessSequencesInvalidSequence(t *testing.T) {
-	// Create a temporary test directory
-	tmpDir, err := os.MkdirTemp("", "seqhasher_test")
-	if err != nil {
-		t.Fatalf("Failed to create temp directory: %v", err)
-	}
-	defer os.RemoveAll(tmpDir)
-
-	runTest(t, "ProcessSequencesInvalidSequence", func(t *testing.T) {
-		logger := &testLogger{t}
-		logger.Logf("%s", colorize(colorYellow, "Testing processSequences with invalid sequence"))
-
-		// Disable sequence validation
-		seq.ValidateSeq = false
-
-		// Create an input with an "invalid" DNA sequence
-		invalidInput := strings.NewReader(">seq1\nACTGINVALID\n")
-
-		output := &bytes.Buffer{}
-		cfg := config{
-			hashTypes:     []string{"sha1"},
-			noFileName:    false,
-			caseSensitive: false,
-			inputFileName: "test.fasta",
-		}
-
-		err := processSequences(invalidInput, output, cfg)
-
-		// The sequence should be processed successfully since ValidateSeq is false
-		if err != nil {
-			t.Errorf("Unexpected error: %v", err)
-		}
-
-		expected := ">test.fasta;3e06752b63358c1a14c4c364513cbc2250674bb8;seq1\nACTGINVALID\n"
-		if got := output.String(); got != expected {
-			t.Errorf("Expected output:\n%s\nGot:\n%s", expected, got)
-		}
-	})
-}
-
-func TestProcessFastaAfterFastq(t *testing.T) {
-	runTest(t, "ProcessFastaAfterFastq", func(t *testing.T) {
-		fastqInput := strings.NewReader("@seq1\nACTG\n+\nDFGH\n@seq2\nAAAA\n+\nBBBB\n")
-		fastqOutput := &bytes.Buffer{}
-		fastqCfg := config{
-			hashTypes:     []string{"sha1"},
-			noFileName:    false,
-			caseSensitive: false,
-			inputFileName: "test.fastq",
-		}
-
-		if err := processSequences(fastqInput, fastqOutput, fastqCfg); err != nil {
-			t.Fatalf("processSequences() FASTQ error = %v", err)
-		}
-
-		fastaInput := strings.NewReader(">seq1\nACTG\n")
-		fastaOutput := &bytes.Buffer{}
-		fastaCfg := config{
-			hashTypes:     []string{"sha1"},
-			noFileName:    false,
-			caseSensitive: false,
-			inputFileName: "test.fasta",
-		}
-
-		if err := processSequences(fastaInput, fastaOutput, fastaCfg); err != nil {
-			t.Fatalf("processSequences() FASTA error = %v", err)
-		}
-
-		got := fastaOutput.String()
-		expected := ">test.fasta;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n"
-		if !strings.HasPrefix(got, ">") {
-			t.Errorf("Expected FASTA output to start with '>', got:\n%s", got)
-		}
-		if strings.Contains(got, "\n+\n") {
-			t.Errorf("Expected FASTA output without a quality section, got:\n%s", got)
-		}
-		if got != expected {
-			t.Errorf("Expected output:\n%s\nGot:\n%s", expected, got)
-		}
-	})
 }
 
 func TestProcessFASTQSequences(t *testing.T) {
-	logger := &testLogger{t}
+	const input = "@seq1\nACTG\n+\nDFGH\n@seq2\nAAAA\n+\nBBBB\n"
 	tests := []struct {
 		name     string
 		cfg      config
-		input    string
 		expected string
 	}{
 		{
 			name: "Basic FASTQ processing",
-			cfg: config{
-				hashTypes:     []string{"sha1"},
-				noFileName:    false,
-				caseSensitive: false,
-				inputFileName: "test.fastq",
-			},
-			input: "@seq1\nACTG\n+\nDFGH\n@seq2\nAAAA\n+\nBBBB\n",
+			cfg:  config{hashTypes: []string{"sha1"}, inputFileName: "test.fastq"},
 			expected: "@test.fastq;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n+\nDFGH\n" +
 				"@test.fastq;e2512172abf8cc9f67fdd49eb6cacf2df71bbad3;seq2\nAAAA\n+\nBBBB\n",
 		},
 		{
 			name: "FASTQ with headers only",
-			cfg: config{
-				headersOnly:   true,
-				hashTypes:     []string{"sha1"},
-				noFileName:    true,
-				caseSensitive: false,
-				inputFileName: "test.fastq",
-			},
-			input: "@seq1\nACTG\n+\nDFGH\n@seq2\nAAAA\n+\nBBBB\n",
+			cfg:  config{headersOnly: true, hashTypes: []string{"sha1"}, noFileName: true, inputFileName: "test.fastq"},
 			expected: "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\n" +
 				"e2512172abf8cc9f67fdd49eb6cacf2df71bbad3;seq2\n",
 		},
 	}
 
 	for _, tt := range tests {
-		runTest(t, tt.name, func(t *testing.T) {
-			logger.Logf(colorize(colorYellow, "Testing FASTQ processing: %s"), tt.name)
-			input := strings.NewReader(tt.input)
-			output := &bytes.Buffer{}
-			err := processSequences(input, output, tt.cfg)
-			if err != nil {
-				t.Errorf("processSequences() error = %v", err)
-				return
-			}
-			got := output.String()
-			if got != tt.expected {
-				t.Errorf("\nProcessSequences failed for %s\nConfig: %+v\nGot:\n%s\nWant:\n%s",
-					tt.name, tt.cfg, got, tt.expected)
-				failedTests = append(failedTests, "ProcessFASTQSequences/"+tt.name)
+		t.Run(tt.name, func(t *testing.T) {
+			if got := process(t, input, tt.cfg); got != tt.expected {
+				t.Errorf("got:\n%s\nwant:\n%s", got, tt.expected)
 			}
 		})
 	}
 }
 
-func TestFlagUsage(t *testing.T) {
-	runTest(t, "FlagUsage", func(t *testing.T) {
-		// Save original stderr and create a pipe
-		oldStderr := os.Stderr
-		r, w, _ := os.Pipe()
-		os.Stderr = w
+func TestProcessFastaAfterFastq(t *testing.T) {
+	// fastx pools readers and records; a FASTA file processed after a FASTQ file
+	// must not inherit quality scores (otherwise, it would be written as FASTQ)
+	cfg := config{hashTypes: []string{"sha1"}, noFileName: true}
+	if got := process(t, "@s1\nACTG\n+\nIIII\n", cfg); !strings.HasPrefix(got, "@") {
+		t.Fatalf("expected FASTQ output, got %q", got)
+	}
+	want := ">65c89f59d38cdbf90dfaf0b0a6884829df8396b0;s1\nACTG\n"
+	if got := process(t, ">s1\nACTG\n", cfg); got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
 
-		// Save original flag.CommandLine and args
-		oldFlagCommandLine := flag.CommandLine
-		oldArgs := os.Args
+func TestProcessSequencesValidationDisabled(t *testing.T) {
+	// processSequences must accept non-IUPAC characters,
+	// regardless of the global validation setting of the `bio` library
+	old := seq.ValidateSeq
+	seq.ValidateSeq = true
+	defer func() { seq.ValidateSeq = old }()
 
-		// Create new FlagSet and set up flags
-		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
-		os.Args = []string{"seqhasher"} // Reset args to avoid interference
+	got := process(t, ">seq1\nAC!@#TG123\n", config{headersOnly: true, hashTypes: []string{"md5"}, noFileName: true})
+	want := fmt.Sprintf("%s;seq1\n", getHashFunc("md5")([]byte("AC!@#TG123")))
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
 
-		// Set up the Usage function as done in parseFlags
-		flag.Usage = func() {
-			printUsage(os.Stderr)
+// failingReader is an io.Reader that returns content which is not FASTA/FASTQ
+type failingReader struct{}
+
+func (failingReader) Read(p []byte) (int, error) {
+	n := copy(p, "invalid input")
+	return n, io.EOF
+}
+
+func TestProcessSequencesInvalidFormat(t *testing.T) {
+	err := processSequences(failingReader{}, io.Discard, config{hashTypes: []string{"sha1"}, inputFileName: "test.fasta"})
+	if err == nil {
+		t.Fatal("expected an error, got nil")
+	}
+	if !strings.Contains(err.Error(), "fastx: invalid FASTA/Q format") {
+		t.Errorf("unexpected error: %v", err)
+	}
+}
+
+// failingWriter is an io.Writer that always fails
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+
+func TestProcessSequencesWriteError(t *testing.T) {
+	// Large enough input to overflow the bufio.Writer buffer
+	input := strings.Repeat(">seq\nACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT\n", 1000)
+	err := processSequences(strings.NewReader(input), failingWriter{}, config{hashTypes: []string{"sha1"}})
+	if err == nil || !strings.Contains(err.Error(), "disk full") {
+		t.Errorf("expected write error, got %v", err)
+	}
+}
+
+func TestGetHashFunc(t *testing.T) {
+	// Golden values; any change indicates that hashes are no longer
+	// compatible with the previous versions of SeqHasher.
+	// (sha1, md5 and sha3 values were cross-checked with sha1sum, md5sum and `openssl dgst -sha3-512`;
+	// the other values pin the output of the current implementation)
+	const longSeq = "GATTACAACGTNNNNACGTRYKMSWBDHVGGCCTTAAGGCATGCATGCAAATTTGGGCCCACGT"
+	tests := []struct {
+		hashType string
+		short    string // hash of "ACTG"
+		long     string // hash of longSeq
+	}{
+		{"sha1",
+			"65c89f59d38cdbf90dfaf0b0a6884829df8396b0",
+			"5a4308377605ca5812cc71d8e6cfe4e3e8a2a6ac"},
+		{"sha3",
+			"01eb915e4d8b6d44d0432c12dfdb949c1da1f37c295a653b8761a1e46ed2d76cb0c297d612af809b9691d341cad536df912cbba6e95a93380cdc9f545d9bfdcc",
+			"1f8bc5c14c6ed19b6ee66d90f52f1077507dc3ff7112d354f99f952a278d9fbc39d9855381d7fae7e7de4c51a48cd73755d42457e52864b4e7e13b9298c5037e"},
+		{"md5",
+			"86bfb9f78dd8b6cd35962bb7324fdbf8",
+			"c7ccbf1e13a9da54efbcff7184053fcf"},
+		{"xxhash",
+			"704b34bf20faedf2",
+			"b21ab8b1eefc36be"},
+		{"xxh3",
+			"623952c8b43f0072",
+			"12f6e04ccc83b107"},
+		{"cityhash",
+			"7ee08b0605f909cf400644ddb3b8b80b",
+			"e162c0806edd65e37a59bbb32397490e"},
+		{"murmur3",
+			"da48f168029d0eff17c81eff7624a72f",
+			"2ef3e3b32e7e35cd29f9d477ed1be80b"},
+		{"nthash",
+			"508876b331232519",
+			"9b72ece692614ffd"},
+		{"blake3",
+			"fe31e49d18b8883e7167198f770b98bba33b533cc12a9bb63ab264e5b70a347a",
+			"750b7f59a606f13810f9ed18c65be6daf7ac4c06d840996c7b93c4e5139bee23"},
+		{"k12",
+			"9985653b7671edf4d1194c22886e3d1324c5ab28768c83e684387aea98c39ca0bceef0014d42ef5a3021b0686c5377529796e36401de254c977e14d59ca9d64ae567d568cd0f63f022a37b9678ac329d874860182f9e20fef9adeb0d3057c93b4f36386234798acfb94f469bee78baac64911e5ae1294db2b86aea32c5b3be12",
+			"70e18932805d9fa4fe3b51e1daf8779b45f1e0260300dff75429fcc0c6e26d3a6381e7e3749d5f35995d8f4b039736a138a9be4216a23c0393e7cb741c4fb1b06355fbaa4a92ad7172011ceb51e073fe5a4ed620b78eb9dbb0299b127485365a8d538cbe6d4f507e7cd00e408ad543416e79fde2c52958e51bd454b60bf09d95"},
+		{"rapidhash",
+			"e5ba56a5fa8a1dcf",
+			"fe2296bab607f24a"},
+		{"rapidhash32",
+			"1f304b6a",
+			"482564f0"},
+	}
+
+	if len(tests) != len(supportedHashTypes) {
+		t.Fatalf("golden values are missing for some hash types (have %d, supported %d)", len(tests), len(supportedHashTypes))
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.hashType, func(t *testing.T) {
+			hashFunc := getHashFunc(tt.hashType)
+			if got := hashFunc([]byte("ACTG")); got != tt.short {
+				t.Errorf("ACTG: got %s, want %s", got, tt.short)
+			}
+			if got := hashFunc([]byte(longSeq)); got != tt.long {
+				t.Errorf("long sequence: got %s, want %s", got, tt.long)
+			}
+		})
+	}
+}
+
+func TestCompressedInput(t *testing.T) {
+	expected := "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\n" +
+		"65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1_lowercase\n" +
+		"e3da52abc8fbdb38b113a187ed0ac763fa86d1d4;seq2\n"
+	cfg := config{hashTypes: []string{"sha1"}, noFileName: true, headersOnly: true}
+
+	for _, ext := range []string{"", ".gz", ".bz2", ".xz", ".zst"} {
+		fileName := testFastaPath + ext
+		t.Run(filepath.Base(fileName), func(t *testing.T) {
+			setArgs(t, "seqhasher", "-n", "-o", fileName)
+			var out bytes.Buffer
+			if err := run(&out); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := out.String(); got != expected {
+				t.Errorf("got:\n%s\nwant:\n%s", got, expected)
+			}
+		})
+	}
+
+	// Uncompressed data read through a plain io.Reader
+	t.Run("io.Reader", func(t *testing.T) {
+		if got := process(t, testSequences, cfg); got != expected {
+			t.Errorf("got:\n%s\nwant:\n%s", got, expected)
 		}
+	})
+}
 
-		// Call flag.Usage() which should trigger our custom printUsage
-		flag.Usage()
+func TestTestDataFiles(t *testing.T) {
+	tests := []struct {
+		file     string
+		expected string
+	}{
+		{
+			file: "./test/seqs_with_spaces.fasta",
+			expected: "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1_uppercase\n" +
+				"65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq2_lowercase\n" +
+				"65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq3_mixed_case\n" +
+				"65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq4_with_spaces\n" +
+				"65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq5_with_tabs\n" +
+				"65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq6_with_newline\n",
+		},
+		{
+			file: "./test/problematic_sequences.fasta",
+			expected: "76a2743bc120793fa6498c881f79f175d80106aa;seq_with_numbers123\n" +
+				"5c8a1ef18f0ebf4876b072f9133b0b3d74b925fd;seq_with_non_dna_bases\n" +
+				"ada3ee6a33271e6c564d8c8f646195b86a4b3b08;seq_with_iupac_bases\n" +
+				"8459ee6c5d718b1db8ba43cc82cbeeb14182bf69;seq_special_chars\n" +
+				";seq_empty\n",
+		},
+		{
+			file: "./test/test3.fastq", // no trailing newline
+			expected: "65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\n" +
+				"e2512172abf8cc9f67fdd49eb6cacf2df71bbad3;seq2\n" +
+				"e3da52abc8fbdb38b113a187ed0ac763fa86d1d4;seq3\n",
+		},
+	}
 
-		// Close writer and restore stderr
-		w.Close()
-		os.Stderr = oldStderr
+	// Suppress the expected warning about empty sequences
+	oldLogOutput := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(oldLogOutput)
 
-		// Read the output
+	for _, tt := range tests {
+		t.Run(filepath.Base(tt.file), func(t *testing.T) {
+			setArgs(t, "seqhasher", "-n", "-o", tt.file)
+			var out bytes.Buffer
+			if err := run(&out); err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := out.String(); got != tt.expected {
+				t.Errorf("got:\n%s\nwant:\n%s", got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestRun(t *testing.T) {
+	t.Run("Version flag", func(t *testing.T) {
+		setArgs(t, "seqhasher", "-version")
+		var out bytes.Buffer
+		if err := run(&out); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := fmt.Sprintf("SeqHasher %s\n", version); out.String() != want {
+			t.Errorf("got %q, want %q", out.String(), want)
+		}
+	})
+
+	t.Run("No input file prints usage", func(t *testing.T) {
+		setArgs(t, "seqhasher")
+		var out bytes.Buffer
+		if err := run(&out); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !strings.Contains(out.String(), "Usage:") {
+			t.Errorf("expected usage, got %q", out.String())
+		}
+	})
+
+	t.Run("Invalid hash type", func(t *testing.T) {
+		setArgs(t, "seqhasher", "-H", "sha256", testFastaPath)
+		if err := run(io.Discard); err == nil || !strings.Contains(err.Error(), "invalid hash type") {
+			t.Errorf("expected invalid hash type error, got %v", err)
+		}
+	})
+
+	t.Run("Non-existent input file", func(t *testing.T) {
+		setArgs(t, "seqhasher", filepath.Join(t.TempDir(), "nonexistent.fasta"))
+		err := run(io.Discard)
+		if !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "error opening input:") {
+			t.Errorf("expected wrapped fs.ErrNotExist, got %v", err)
+		}
+	})
+
+	t.Run("Valid input file", func(t *testing.T) {
+		setArgs(t, "seqhasher", testFastaPath)
+		var out bytes.Buffer
+		if err := run(&out); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		want := ">./test/test.fasta;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n"
+		if !strings.HasPrefix(out.String(), want) {
+			t.Errorf("got %q, want prefix %q", out.String(), want)
+		}
+	})
+
+	t.Run("Output to file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "out.fasta")
+		setArgs(t, "seqhasher", "-n", testFastaPath, path)
+		var out bytes.Buffer
+		if err := run(&out); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Errorf("expected no output to writer, got %q", out.String())
+		}
+		content, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("failed to read output file: %v", err)
+		}
+		if !strings.HasPrefix(string(content), ">65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n") {
+			t.Errorf("unexpected output file content: %q", content)
+		}
+	})
+
+	t.Run("Output to invalid directory", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "nonexistent", "out.fasta")
+		setArgs(t, "seqhasher", testFastaPath, path)
+		err := run(io.Discard)
+		if !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "error opening output:") {
+			t.Errorf("expected wrapped fs.ErrNotExist, got %v", err)
+		}
+	})
+
+	t.Run("Stdin to stdout", func(t *testing.T) {
+		setStdin(t, ">seq1\nactg\n")
+		setArgs(t, "seqhasher", "-H", "md5", "-", "-")
+		var out bytes.Buffer
+		if err := run(&out); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := ">86bfb9f78dd8b6cd35962bb7324fdbf8;seq1\nACTG\n"; out.String() != want {
+			t.Errorf("got %q, want %q", out.String(), want)
+		}
+	})
+
+	t.Run("Stdin FASTQ with name override", func(t *testing.T) {
+		setStdin(t, "@seq1\nACTG\n+\nIIII\n")
+		setArgs(t, "seqhasher", "--name", "sample", "-")
+		var out bytes.Buffer
+		if err := run(&out); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if want := "@sample;65c89f59d38cdbf90dfaf0b0a6884829df8396b0;seq1\nACTG\n+\nIIII\n"; out.String() != want {
+			t.Errorf("got %q, want %q", out.String(), want)
+		}
+	})
+}
+
+func TestPrintUsage(t *testing.T) {
+	t.Run("Regular usage", func(t *testing.T) {
+		setArgs(t, "seqhasher")
 		var buf bytes.Buffer
-		io.Copy(&buf, r)
-		r.Close()
-
-		// Restore original flag.CommandLine and args
-		flag.CommandLine = oldFlagCommandLine
-		os.Args = oldArgs
-
-		// Verify the output contains expected content
-		output := buf.String()
-		expectedStrings := []string{
+		printUsage(&buf)
+		for _, str := range []string{
 			"SeqHasher v",
-			"Usage:",
+			"Usage: seqhasher [options]",
 			"Options:",
 			"Supported hash types:",
-		}
-
-		for _, str := range expectedStrings {
-			if !strings.Contains(output, str) {
-				t.Errorf("Expected flag.Usage output to contain '%s', but it was not found\nGot:\n%s",
-					str, output)
+			"If input_file is '-' or omitted, reads from stdin",
+		} {
+			if !strings.Contains(buf.String(), str) {
+				t.Errorf("expected usage output to contain %q\ngot:\n%s", str, buf.String())
 			}
 		}
 	})
+
+	t.Run("Detailed help", func(t *testing.T) {
+		setArgs(t, "seqhasher", "--help")
+		var buf bytes.Buffer
+		printUsage(&buf)
+		for _, str := range []string{
+			"SeqHasher",
+			"DNA Sequence Hashing Tool",
+			"version:",
+			"Usage:",
+			"Overview:",
+			"Options:",
+			"Arguments:",
+			"Examples:",
+			"https://github.com/vmikk/seqhasher",
+		} {
+			if !strings.Contains(buf.String(), str) {
+				t.Errorf("expected detailed help to contain %q\ngot:\n%s", str, buf.String())
+			}
+		}
+	})
+}
+
+func TestFlagUsage(t *testing.T) {
+	// parseFlags sets flag.Usage, which is called on flag parsing errors and must print to stderr
+	setArgs(t, "seqhasher")
+	if _, err := parseFlags(); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStderr := os.Stderr
+	os.Stderr = w
+	flag.Usage()
+	os.Stderr = oldStderr
+	_ = w.Close()
+
+	var buf bytes.Buffer
+	if _, err := io.Copy(&buf, r); err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+
+	for _, str := range []string{"SeqHasher v", "Usage:", "Options:", "-hash", "Supported hash types:"} {
+		if !strings.Contains(buf.String(), str) {
+			t.Errorf("expected flag.Usage output to contain %q\ngot:\n%s", str, buf.String())
+		}
+	}
 }

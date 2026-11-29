@@ -16,17 +16,6 @@ import (
 	"testing"
 )
 
-// setArgs replaces os.Args and the global FlagSet for the duration of a test
-func setArgs(t *testing.T, args ...string) {
-	t.Helper()
-	oldArgs, oldCommandLine, oldUsage := os.Args, flag.CommandLine, flag.Usage
-	t.Cleanup(func() {
-		os.Args, flag.CommandLine, flag.Usage = oldArgs, oldCommandLine, oldUsage
-	})
-	os.Args = args
-	flag.CommandLine = flag.NewFlagSet(args[0], flag.ContinueOnError)
-}
-
 // parseFlagsWithArgs runs parseFlags with the given command-line arguments using a fresh FlagSet
 func parseFlagsWithArgs(t *testing.T, args ...string) (config, error) {
 	t.Helper()
@@ -43,9 +32,9 @@ func TestParseFlagsHashTypeList(t *testing.T) {
 	}{
 		{name: "Spaces after commas", hash: "sha1, md5", want: []string{"sha1", "md5"}},
 		{name: "Surrounding spaces", hash: " xxh3 , rapidhash ", want: []string{"xxh3", "rapidhash"}},
-		{name: "Trailing comma", hash: "sha1,", errSubstr: "Empty hash type"},
-		{name: "Only spaces", hash: " ", errSubstr: "Empty hash type"},
-		{name: "Invalid among valid", hash: "sha1, foo", errSubstr: "Invalid hash type: foo."},
+		{name: "Trailing comma", hash: "sha1,", errSubstr: "empty hash type"},
+		{name: "Only spaces", hash: " ", errSubstr: "empty hash type"},
+		{name: "Invalid among valid", hash: "sha1, foo", errSubstr: "invalid hash type: foo."},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -90,9 +79,9 @@ func TestParseFlagsPositionalArguments(t *testing.T) {
 		wantIn    string
 		wantOut   string
 	}{
-		{name: "Option after input", args: []string{"seqhasher", "in.fasta", "-n"}, errSubstr: `Unexpected option "-n"`},
-		{name: "Option after output", args: []string{"seqhasher", "in.fasta", "out.fasta", "--hash", "md5"}, errSubstr: `Unexpected option "--hash"`},
-		{name: "Too many arguments", args: []string{"seqhasher", "in.fasta", "out.fasta", "extra"}, errSubstr: "Too many arguments"},
+		{name: "Option after input", args: []string{"seqhasher", "in.fasta", "-n"}, errSubstr: `unexpected option "-n"`},
+		{name: "Option after output", args: []string{"seqhasher", "in.fasta", "out.fasta", "--hash", "md5"}, errSubstr: `unexpected option "--hash"`},
+		{name: "too many arguments", args: []string{"seqhasher", "in.fasta", "out.fasta", "extra"}, errSubstr: "too many arguments"},
 		{name: "Stdin and stdout", args: []string{"seqhasher", "-n", "-", "-"}, wantIn: "-", wantOut: "-"},
 		{name: "Input and output", args: []string{"seqhasher", "in.fasta", "out.fasta"}, wantIn: "in.fasta", wantOut: "out.fasta"},
 	}
