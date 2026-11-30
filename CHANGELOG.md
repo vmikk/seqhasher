@@ -1,8 +1,10 @@
 # Changelog
 
 
-- [SeqHasher v1.3.0b]
+- [SeqHasher v1.3.0]
     - `seqhasher`:
+        - Faster processing (~3.5-5x for uncompressed input with fast hash functions, ~1.7x for `sha3`), with almost no memory allocations per sequence
+        - FASTQ records with empty sequences are now written in FASTQ format (previously, in FASTA format)
         - Fixed handling of whitespace in the list of hash types (e.g., `--hash "sha1, md5"` previously produced SHA-1 twice)
         - Options placed after file names now cause an error (previously, e.g., `seqhasher in.fa -n` wrote output to a file named `-n`)
         - Empty sequences produce a single warning (with a count) instead of a message per sequence and hash type
@@ -12,6 +14,7 @@
     - Tests:
         - Simplified the test suite (standard `go test`, no global state shared between tests)
         - Added golden hash values for all algorithms, stdin, FASTQ, CRLF, and regression tests
+        - Added benchmarks and a fuzz test for sequence normalization
     - CI:
         - Consolidated test workflows (`go vet`, `go test -race` on Linux and macOS, `golangci-lint`)
         - Updated GitHub Actions
