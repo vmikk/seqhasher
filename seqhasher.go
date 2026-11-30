@@ -11,6 +11,7 @@ import (
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha3"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"flag"
@@ -19,6 +20,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/shenwei356/bio/seq"
 	"github.com/shenwei356/bio/seqio/fastx"
@@ -242,7 +244,7 @@ func printUsage(w io.Writer) {
 }
 
 func processSequences(input io.Reader, output io.Writer, cfg config) error {
-	writer := bufio.NewWriter(output)
+	writer := bufio.NewWriterSize(output, 1<<16)
 	defer writer.Flush()
 
 	inputFileName := cfg.inputFileName
@@ -250,6 +252,12 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 		inputFileName = cfg.nameOverride
 	} else if inputFileName == "-" {
 		cfg.noFileName = true // Skip filename for stdin unless overridden
+	}
+
+	// Resolve hash functions once
+	hashFuncs := make([]appendHashFunc, len(cfg.hashTypes))
+	for i, hashType := range cfg.hashTypes {
+		hashFuncs[i] = getAppendHashFunc(hashType)
 	}
 
 	// Disable sequence validation (any characters are allowed in sequences)
@@ -261,7 +269,10 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 	}
 	defer reader.Close()
 
-	var emptyRecords int // number of records with empty sequences
+	var (
+		emptyRecords int    // number of records with empty sequences
+		header       []byte // reusable buffer for the new header
+	)
 
 	for {
 		record, err := reader.Read()
@@ -271,56 +282,50 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 			}
 			return fmt.Errorf("error reading record: %w", err)
 		}
-		// fastx pools records; FASTA reads can inherit quality from a prior FASTQ read
-		if !reader.IsFastq {
-			record.Seq.Qual = nil
-			record.Seq.QualValue = nil
-		}
 
-		seq := record.Seq.Seq
-
-		// Strip all whitespace characters from sequence before processing
-		// (as defined by Unicode's White Space property, which includes
-		// '\t', '\n', '\v', '\f', '\r', ' ', U+0085 (NEL), U+00A0 (NBSP)
-		seq = bytes.Join(bytes.Fields(seq), nil)
-
-		// Convert sequence to uppercase if case-insensitive hashing is enabled
-		if !cfg.caseSensitive {
-			seq = bytes.ToUpper(seq)
-		}
-		record.Seq.Seq = seq // Update the sequence in-place
-
-		// Compute hashes (empty sequences get empty hash fields)
-		hashes := make([]string, 0, len(cfg.hashTypes))
+		// Strip whitespace and convert to uppercase (unless case-sensitive hashing is enabled)
+		// NB. the sequence is modified in place
+		seq := normalizeSeq(record.Seq.Seq, !cfg.caseSensitive)
 		if len(seq) == 0 {
 			emptyRecords++
 		}
-		for _, hashType := range cfg.hashTypes {
-			hashFunc := getHashFunc(hashType)
-			hashes = append(hashes, hashFunc(seq))
-		}
 
-		// Modify header in-place
-		if cfg.noFileName {
-			if len(hashes) > 0 {
-				record.Name = []byte(fmt.Sprintf("%s;%s", strings.Join(hashes, ";"), record.Name))
-			}
-		} else {
-			if len(hashes) > 0 {
-				record.Name = []byte(fmt.Sprintf("%s;%s;%s", inputFileName, strings.Join(hashes, ";"), record.Name))
-			} else {
-				record.Name = []byte(fmt.Sprintf("%s;%s", inputFileName, record.Name))
-			}
+		// Build the new header: [file name;]hash1;hash2;...;original header
+		// (empty sequences get empty hash fields)
+		header = header[:0]
+		if !cfg.noFileName {
+			header = append(header, inputFileName...)
+			header = append(header, ';')
 		}
+		for _, hashFunc := range hashFuncs {
+			header = hashFunc(header, seq)
+			header = append(header, ';')
+		}
+		header = append(header, record.Name...)
 
-		if cfg.headersOnly {
-			if _, err := fmt.Fprintf(writer, "%s\n", record.Name); err != nil {
-				return fmt.Errorf("error writing header: %w", err)
-			}
-		} else {
-			if _, err := writer.Write(record.Format(0)); err != nil {
-				return fmt.Errorf("error writing record: %w", err)
-			}
+		// Write the record
+		// (bufio.Writer errors are sticky, so it is enough to check the last write of each record)
+		switch {
+		case cfg.headersOnly:
+			_, _ = writer.Write(header)
+			err = writer.WriteByte('\n')
+		case reader.IsFastq:
+			_ = writer.WriteByte('@')
+			_, _ = writer.Write(header)
+			_ = writer.WriteByte('\n')
+			_, _ = writer.Write(seq)
+			_, _ = writer.WriteString("\n+\n")
+			_, _ = writer.Write(record.Seq.Qual)
+			err = writer.WriteByte('\n')
+		default:
+			_ = writer.WriteByte('>')
+			_, _ = writer.Write(header)
+			_ = writer.WriteByte('\n')
+			_, _ = writer.Write(seq)
+			err = writer.WriteByte('\n')
+		}
+		if err != nil {
+			return fmt.Errorf("error writing record: %w", err)
 		}
 	}
 
@@ -330,6 +335,15 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 
 	return writer.Flush()
 }
+
+// asciiSpace[c] is 1 for ASCII whitespace characters ('\t', '\n', '\v', '\f', '\r', ' ') and 0 otherwise
+var asciiSpace = [256]byte{'\t': 1, '\n': 1, '\v': 1, '\f': 1, '\r': 1, ' ': 1}
+
+// Constants for processing 8 bytes at a time (SWAR)
+const (
+	swarOnes = 0x0101010101010101
+	swarHigh = 0x8080808080808080 // high bit of each byte
+)
 
 // normalizeSeq removes all whitespace characters from the sequence
 // and optionally converts it to uppercase.
@@ -396,69 +410,114 @@ func normalizeSeqUnicode(s []byte, toUpper bool) []byte {
 	return s
 }
 
+// appendHashFunc appends the hex-encoded hash of data to dst and returns the extended buffer.
+// For empty data, dst is returned unchanged.
+type appendHashFunc func(dst, data []byte) []byte
+
+// appendHex64 appends v as a 16-character zero-padded lowercase hex string (as "%016x")
+func appendHex64(dst []byte, v uint64) []byte {
+	var b [8]byte
+	binary.BigEndian.PutUint64(b[:], v)
+	return hex.AppendEncode(dst, b[:])
+}
+
+// appendHex32 appends v as an 8-character zero-padded lowercase hex string (as "%08x")
+func appendHex32(dst []byte, v uint32) []byte {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], v)
+	return hex.AppendEncode(dst, b[:])
+}
 
 // getHashFunc returns a function that takes a byte slice and returns a hex string
 // of the hash based on the specified hash type.
 // For empty input, the returned function returns an empty string.
 // The hash type must be one of `supportedHashTypes` (validated in `parseFlags`).
 func getHashFunc(hashType string) func([]byte) string {
-	if !isValidHashType(hashType) {
-		panic(fmt.Sprintf("getHashFunc: unsupported hash type %q", hashType))
-	}
+	f := getAppendHashFunc(hashType)
 	return func(data []byte) string {
-		if len(data) == 0 {
-			return ""
-		}
+		return string(f(nil, data))
+	}
+}
 
-		switch hashType {
+// getAppendHashFunc returns an appendHashFunc for the specified hash type.
+// The hash type must be one of `supportedHashTypes` (validated in `parseFlags`).
+func getAppendHashFunc(hashType string) appendHashFunc {
+	var f appendHashFunc
 
-		case "sha1":
+	switch hashType {
+	case "sha1":
+		f = func(dst, data []byte) []byte {
 			hash := sha1.Sum(data)
-			return hex.EncodeToString(hash[:])
-		case "sha3":
+			return hex.AppendEncode(dst, hash[:])
+		}
+	case "sha3":
+		f = func(dst, data []byte) []byte {
 			hash := sha3.Sum512(data)
-			return hex.EncodeToString(hash[:])
-		case "md5":
+			return hex.AppendEncode(dst, hash[:])
+		}
+	case "md5":
+		f = func(dst, data []byte) []byte {
 			hash := md5.Sum(data)
-			return hex.EncodeToString(hash[:])
-		case "xxhash":
-			hash := xxhash.Sum64(data)
-			return fmt.Sprintf("%016x", hash)
-		case "xxh3":
-			hash := xxh3.Hash(data)
-			return fmt.Sprintf("%016x", hash)
-		case "cityhash":
+			return hex.AppendEncode(dst, hash[:])
+		}
+	case "xxhash":
+		f = func(dst, data []byte) []byte {
+			return appendHex64(dst, xxhash.Sum64(data))
+		}
+	case "xxh3":
+		f = func(dst, data []byte) []byte {
+			return appendHex64(dst, xxh3.Hash(data))
+		}
+	case "cityhash":
+		f = func(dst, data []byte) []byte {
 			hash := city.Hash128(data)
-			return fmt.Sprintf("%016x%016x", hash.High, hash.Low)
-		case "murmur3":
+			return appendHex64(appendHex64(dst, hash.High), hash.Low)
+		}
+	case "murmur3":
+		f = func(dst, data []byte) []byte {
 			h1, h2 := murmur3.Sum128(data)
-			return fmt.Sprintf("%016x%016x", h1, h2)
-		case "nthash":
+			return appendHex64(appendHex64(dst, h1), h2)
+		}
+	case "nthash":
+		f = func(dst, data []byte) []byte {
 			hasher, err := nthash.NewHasher(&data, uint(len(data)))
 			if err != nil {
 				log.Printf("Error creating ntHash hasher: %v", err)
-				return ""
+				return dst
 			}
 			hash, _ := hasher.Next(false) // false for non-canonical hash
-			return fmt.Sprintf("%016x", hash)
-		case "blake3":
+			return appendHex64(dst, hash)
+		}
+	case "blake3":
+		f = func(dst, data []byte) []byte {
 			hash := blake3.Sum256(data)
-			return hex.EncodeToString(hash[:])
-		case "k12":
+			return hex.AppendEncode(dst, hash[:])
+		}
+	case "k12":
+		f = func(dst, data []byte) []byte {
 			x := k12.NewDraft10(nil)
 			_, _ = x.Write(data)
-			out := make([]byte, 128) // 128 bytes = 1024 bits
-			_, _ = x.Read(out)
-			return hex.EncodeToString(out)
-		case "rapidhash":
-			hash := rapidhash.Hash(data)
-			return fmt.Sprintf("%016x", hash)
-		case "rapidhash32":
-			h64 := rapidhash.Hash(data)
-			h32 := uint32(h64) ^ uint32(h64>>32) // Fold to 32-bit
-			return fmt.Sprintf("%08x", h32)
-		default: // Unreachable (hash type is validated above)
-			panic(fmt.Sprintf("getHashFunc: unsupported hash type %q", hashType))
+			var out [128]byte // 128 bytes = 1024 bits
+			_, _ = x.Read(out[:])
+			return hex.AppendEncode(dst, out[:])
 		}
+	case "rapidhash":
+		f = func(dst, data []byte) []byte {
+			return appendHex64(dst, rapidhash.Hash(data))
+		}
+	case "rapidhash32":
+		f = func(dst, data []byte) []byte {
+			h64 := rapidhash.Hash(data)
+			return appendHex32(dst, uint32(h64)^uint32(h64>>32)) // Fold to 32-bit
+		}
+	default:
+		panic(fmt.Sprintf("getHashFunc: unsupported hash type %q", hashType))
+	}
+
+	return func(dst, data []byte) []byte {
+		if len(data) == 0 {
+			return dst
+		}
+		return f(dst, data)
 	}
 }
