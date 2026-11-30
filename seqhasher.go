@@ -331,6 +331,72 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 	return writer.Flush()
 }
 
+// normalizeSeq removes all whitespace characters from the sequence
+// and optionally converts it to uppercase.
+// ASCII sequences (the common case) are processed in place without allocations, 8 bytes at a time.
+// Sequences containing non-ASCII bytes are processed with Unicode-aware functions
+// (whitespace as defined by Unicode's White Space property, including U+0085 (NEL) and U+00A0 (NBSP)).
+// The result is identical to `bytes.ToUpper(bytes.Join(bytes.Fields(s), nil))` (without ToUpper if !toUpper).
+func normalizeSeq(s []byte, toUpper bool) []byte {
+	var lowBytes uint64 // non-zero if there are bytes < 0x21 (control characters or space)
+
+	i := 0
+	for ; i+8 <= len(s); i += 8 {
+		w := binary.LittleEndian.Uint64(s[i:])
+		if w&swarHigh != 0 {
+			// Non-ASCII bytes found.
+			// NB. the preceding bytes may already be converted to uppercase,
+			// which does not affect the result of the Unicode-aware processing
+			return normalizeSeqUnicode(s, toUpper)
+		}
+		// For ASCII bytes b (< 0x80), adding a constant < 0x80 to each byte never carries over,
+		// so the high bit of each byte in the sum indicates whether b >= (0x80 - constant)
+		lowBytes |= ^(w + swarOnes*(0x80-0x21)) & swarHigh // b < 0x21
+		if toUpper {
+			geA := w + swarOnes*(0x80-'a')      // b >= 'a'
+			gtZ := w + swarOnes*(0x80-'z'-1)    // b > 'z'
+			w ^= ((geA &^ gtZ) & swarHigh) >> 2 // clear the 0x20 bit of lowercase letters
+			binary.LittleEndian.PutUint64(s[i:], w)
+		}
+	}
+	for ; i < len(s); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			return normalizeSeqUnicode(s, toUpper)
+		}
+		if c < 0x21 {
+			lowBytes = 1
+		}
+		if toUpper && 'a' <= c && c <= 'z' {
+			s[i] = c - ('a' - 'A')
+		}
+	}
+
+	if lowBytes == 0 {
+		return s // common case: no whitespace
+	}
+
+	// Remove whitespace (in place)
+	n := 0
+	for _, c := range s {
+		if asciiSpace[c] == 0 {
+			s[n] = c
+			n++
+		}
+	}
+	return s[:n]
+}
+
+// normalizeSeqUnicode is the Unicode-aware (allocating) version of normalizeSeq
+func normalizeSeqUnicode(s []byte, toUpper bool) []byte {
+	s = bytes.Join(bytes.Fields(s), nil)
+	if toUpper {
+		s = bytes.ToUpper(s)
+	}
+	return s
+}
+
+
 // getHashFunc returns a function that takes a byte slice and returns a hex string
 // of the hash based on the specified hash type.
 // For empty input, the returned function returns an empty string.
