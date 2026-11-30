@@ -364,6 +364,19 @@ func TestProcessFastaAfterFastq(t *testing.T) {
 	}
 }
 
+func TestProcessFASTQEmptySequence(t *testing.T) {
+	// FASTQ records with empty sequences must be written as FASTQ (not as FASTA)
+	oldLogOutput := log.Writer()
+	log.SetOutput(io.Discard)
+	defer log.SetOutput(oldLogOutput)
+
+	got := process(t, "@a\n\n+\n\n@b\nAC\n+\nII\n", config{hashTypes: []string{"sha1"}, noFileName: true})
+	want := "@;a\n\n+\n\n@b1fb3bec6fdb22e19a94fe4c6c4481ccba2ee9f0;b\nAC\n+\nII\n"
+	if got != want {
+		t.Errorf("got %q, want %q", got, want)
+	}
+}
+
 func TestProcessSequencesValidationDisabled(t *testing.T) {
 	// processSequences must accept non-IUPAC characters,
 	// regardless of the global validation setting of the `bio` library
