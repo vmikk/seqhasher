@@ -29,6 +29,10 @@ archives:
 checksum:
   name_template: "checksums.txt"
 
+# Tags with a pre-release suffix (e.g., `1.3.0-beta.1`) are published as pre-releases
+release:
+  prerelease: auto
+
 # Release notes are maintained in CHANGELOG.md
 changelog:
   disable: true
