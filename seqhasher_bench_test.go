@@ -53,6 +53,14 @@ func BenchmarkProcessSequences(b *testing.B) {
 		b.Run("fasta/"+hashes, func(b *testing.B) { benchmarkProcess(b, fasta, cfg) })
 	}
 
+	// Sequence transformations before hashing (compare with "fasta/xxh3")
+	b.Run("fasta/xxh3+canonical", func(b *testing.B) {
+		benchmarkProcess(b, fasta, config{hashTypes: []string{"xxh3"}, inputFileName: "sample.fasta", canonical: true})
+	})
+	b.Run("fasta/xxh3+strip-gaps+rna-to-dna", func(b *testing.B) {
+		benchmarkProcess(b, fasta, config{hashTypes: []string{"xxh3"}, inputFileName: "sample.fasta", stripGaps: true, rnaToDNA: true})
+	})
+
 	b.Run("fasta-headers/sha1", func(b *testing.B) {
 		benchmarkProcess(b, fasta, config{hashTypes: []string{"sha1"}, headersOnly: true, noFileName: true})
 	})

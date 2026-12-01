@@ -146,7 +146,7 @@ func TestGetHashFuncEmptyAndInvalid(t *testing.T) {
 			t.Errorf("expected panic for unsupported hash type")
 		}
 	}()
-	getHashFunc("sha256")
+	getHashFunc("sha512")
 }
 
 func TestPrintUsageOutputAndHelpDetection(t *testing.T) {
