@@ -3,6 +3,11 @@
 
 - [SeqHasher v1.3.0]
     - `seqhasher`:
+        - Added `--canonical` option for strand-independent hashing (the lexicographically smaller of the sequence and its IUPAC-aware reverse complement is hashed)
+        - Added `--strip-gaps` (remove `-` and `.`) and `--rna-to-dna` (convert `U` to `T`) options; like `--canonical`, they affect only the hashed sequence, not the output
+        - Added `sha256` and `xxh128` (XXH3 128-bit) hash algorithms
+        - A warning is printed when `nthash` is used: when applied to the whole sequence, it ignores non-ACGTU characters, and bases 64 positions apart can be swapped without changing the hash (see README)
+        - Help (`-h`/`--help`) is printed to stdout instead of stderr (also when placed after the file names)
         - Faster processing (~3.5-5x for uncompressed input with fast hash functions, ~1.7x for `sha3`), with almost no memory allocations per sequence
         - FASTQ records with empty sequences are now written in FASTQ format (previously, in FASTA format)
         - Fixed handling of whitespace in the list of hash types (e.g., `--hash "sha1, md5"` previously produced SHA-1 twice)
