@@ -185,6 +185,37 @@ function test_fastq_file {
   fi
 }
 
+# Test strand-independent hashing (forward and reverse-complement sequences get the same hash;
+# output sequences are not changed)
+function test_canonical {
+  result=$(printf ">fwd\nAACG\n>rev\ncgtt\n" | ../seqhasher --nofilename --canonical - -)
+  expected=$(printf ">16b3215ee2bf25b5d71bc50919e0c65a512489eb;fwd\nAACG\n>16b3215ee2bf25b5d71bc50919e0c65a512489eb;rev\nCGTT\n")
+  ((total_tests++))
+  if [[ "$result" != "$expected" ]]; then
+    echo -e "\e[31m'Canonical' test failed\e[0m"
+    echo -e "\nExpected:"
+    echo "$expected"
+    echo -e "\nObtained:"
+    echo "$result"
+    ((failed++))
+  else
+    echo -e "\e[32m'Canonical' test passed\e[0m"
+  fi
+}
+
+# Test that help is printed to stdout (with exit code 0), even after the file names
+function test_help_stdout {
+  result=$(../seqhasher test2.fasta --help 2>/dev/null)
+  status=$?
+  ((total_tests++))
+  if [[ $status -ne 0 || "$result" != *"Overview:"* ]]; then
+    echo -e "\e[31m'Help to stdout' test failed (exit code $status)\e[0m"
+    ((failed++))
+  else
+    echo -e "\e[32m'Help to stdout' test passed\e[0m"
+  fi
+}
+
 test_basic_usage
 test_custom_name
 test_headers_only
@@ -195,6 +226,8 @@ test_compressed_files
 test_whitespace_stripping
 test_long_sequence
 test_fastq_file
+test_canonical
+test_help_stdout
 
 if [[ $failed -eq 0 ]]; then
   echo -e "\n\e[32mAll $total_tests tests passed\e[0m"
