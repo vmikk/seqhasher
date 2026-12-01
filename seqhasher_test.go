@@ -122,7 +122,7 @@ func TestParseFlags(t *testing.T) {
 		{
 			name:           "Invalid hash type",
 			args:           []string{"cmd", "-hash", "invalid,sha1", "input.fasta"},
-			expectedErrMsg: "invalid hash type: invalid. Supported types are: sha1, sha3, md5, xxhash, xxh3, cityhash, murmur3, nthash, blake3, k12, rapidhash, rapidhash32",
+			expectedErrMsg: "invalid hash type: invalid. Supported types are: sha1, sha256, sha3, md5, xxhash, xxh3, xxh128, cityhash, murmur3, nthash, blake3, k12, rapidhash, rapidhash32",
 		},
 	}
 
@@ -156,7 +156,7 @@ func TestIsValidHashType(t *testing.T) {
 			t.Errorf("isValidHashType(%q) = false, want true", ht)
 		}
 	}
-	for _, ht := range []string{"invalid", "", "SHA1", " sha1", "sha256"} {
+	for _, ht := range []string{"invalid", "", "SHA1", " sha1", "sha512"} {
 		if isValidHashType(ht) {
 			t.Errorf("isValidHashType(%q) = true, want false", ht)
 		}
@@ -426,7 +426,7 @@ func TestProcessSequencesWriteError(t *testing.T) {
 func TestGetHashFunc(t *testing.T) {
 	// Golden values; any change indicates that hashes are no longer
 	// compatible with the previous versions of SeqHasher.
-	// (sha1, md5 and sha3 values were cross-checked with sha1sum, md5sum and `openssl dgst -sha3-512`;
+	// (sha1, sha256, md5 and sha3 values were cross-checked with sha1sum, sha256sum, md5sum and `openssl dgst -sha3-512`;
 	// the other values pin the output of the current implementation)
 	const longSeq = "GATTACAACGTNNNNACGTRYKMSWBDHVGGCCTTAAGGCATGCATGCAAATTTGGGCCCACGT"
 	tests := []struct {
@@ -437,6 +437,9 @@ func TestGetHashFunc(t *testing.T) {
 		{"sha1",
 			"65c89f59d38cdbf90dfaf0b0a6884829df8396b0",
 			"5a4308377605ca5812cc71d8e6cfe4e3e8a2a6ac"},
+		{"sha256",
+			"e432b64b72068a1dcddea5622d599cc572f517865b5b918a0fab0badf78bac72",
+			"a5e0cb2299d37a64d3b1493cff7aba242a4cffa35ee13e9d206467960b002576"},
 		{"sha3",
 			"01eb915e4d8b6d44d0432c12dfdb949c1da1f37c295a653b8761a1e46ed2d76cb0c297d612af809b9691d341cad536df912cbba6e95a93380cdc9f545d9bfdcc",
 			"1f8bc5c14c6ed19b6ee66d90f52f1077507dc3ff7112d354f99f952a278d9fbc39d9855381d7fae7e7de4c51a48cd73755d42457e52864b4e7e13b9298c5037e"},
@@ -449,6 +452,9 @@ func TestGetHashFunc(t *testing.T) {
 		{"xxh3",
 			"623952c8b43f0072",
 			"12f6e04ccc83b107"},
+		{"xxh128",
+			"92615ce885886b323b5d5ecf4c2fcb97",
+			"3ef8b83c12a25576ef71a31c9d53f044"},
 		{"cityhash",
 			"7ee08b0605f909cf400644ddb3b8b80b",
 			"e162c0806edd65e37a59bbb32397490e"},
@@ -590,7 +596,7 @@ func TestRun(t *testing.T) {
 	})
 
 	t.Run("Invalid hash type", func(t *testing.T) {
-		setArgs(t, "seqhasher", "-H", "sha256", testFastaPath)
+		setArgs(t, "seqhasher", "-H", "sha512", testFastaPath)
 		if err := run(io.Discard); err == nil || !strings.Contains(err.Error(), "invalid hash type") {
 			t.Errorf("expected invalid hash type error, got %v", err)
 		}
