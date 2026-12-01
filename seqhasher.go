@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"crypto/md5"
 	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/sha3"
 	"encoding/binary"
 	"encoding/hex"
@@ -19,6 +20,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"unicode/utf8"
 
@@ -43,7 +45,13 @@ var version = "1.3.0"
 
 const defaultHashType = "sha1" // Default hash type
 
-var supportedHashTypes = []string{"sha1", "sha3", "md5", "xxhash", "xxh3", "cityhash", "murmur3", "nthash", "blake3", "k12", "rapidhash", "rapidhash32"}
+var supportedHashTypes = []string{"sha1", "sha256", "sha3", "md5", "xxhash", "xxh3", "xxh128", "cityhash", "murmur3", "nthash", "blake3", "k12", "rapidhash", "rapidhash32"}
+
+// nthashWarning is printed (to stderr) whenever the ntHash algorithm is selected
+const nthashWarning = "Warning: nthash is not a reliable whole-sequence identifier: " +
+	"all non-ACGTU characters (N, IUPAC codes, gaps) are ignored, and bases 64 positions apart can be swapped " +
+	"without changing the hash, so different sequences may share the same hash value. " +
+	"Consider using xxh3, xxh128 or sha1 instead"
 
 // Configuration structure (flags)
 type config struct {
@@ -51,10 +59,14 @@ type config struct {
 	hashTypes      []string
 	noFileName     bool
 	caseSensitive  bool
+	canonical      bool // hash the lexicographically smaller of the sequence and its reverse complement
+	stripGaps      bool // remove gap characters ('-' and '.') before hashing
+	rnaToDNA       bool // convert U to T before hashing
 	inputFileName  string
 	outputFileName string
 	nameOverride   string
 	showVersion    bool
+	showHelp       bool
 }
 
 func main() {
@@ -68,6 +80,11 @@ func run(w io.Writer) error {
 	cfg, err := parseFlags()
 	if err != nil {
 		return err
+	}
+
+	if cfg.showHelp {
+		printUsage(w) // detailed help (to stdout)
+		return nil
 	}
 
 	if cfg.showVersion {
@@ -86,6 +103,10 @@ func run(w io.Writer) error {
 	}
 	defer input.Close()
 
+	if slices.Contains(cfg.hashTypes, "nthash") {
+		log.Print(nthashWarning)
+	}
+
 	output := w
 	if cfg.outputFileName != "" && cfg.outputFileName != "-" {
 		outputFile, err := getOutput(cfg.outputFileName)
@@ -102,11 +123,18 @@ func run(w io.Writer) error {
 func parseFlags() (config, error) {
 	cfg := config{}
 
+	// Help may be requested anywhere among the arguments (including after the file names);
+	// it is printed to stdout by `run`
+	if isHelpRequested() {
+		cfg.showHelp = true
+		return cfg, nil
+	}
+
 	flag.BoolVar(&cfg.headersOnly, "headersonly", false, "Output only headers")
 	flag.BoolVar(&cfg.headersOnly, "o", false, "Output only headers (shorthand)")
 
 	var hashTypesString string
-	flag.StringVar(&hashTypesString, "hash", defaultHashType, "Hash type(s) (comma-separated: sha1, sha3, md5, xxhash, xxh3, cityhash, murmur3, nthash, blake3, k12, rapidhash, rapidhash32)")
+	flag.StringVar(&hashTypesString, "hash", defaultHashType, "Hash type(s) (comma-separated: "+strings.Join(supportedHashTypes, ", ")+")")
 	flag.StringVar(&hashTypesString, "H", defaultHashType, "Hash type(s) (shorthand)")
 
 	flag.BoolVar(&cfg.noFileName, "nofilename", false, "Do not include file name in output")
@@ -114,6 +142,10 @@ func parseFlags() (config, error) {
 
 	flag.BoolVar(&cfg.caseSensitive, "casesensitive", false, "Case-sensitive hashing")
 	flag.BoolVar(&cfg.caseSensitive, "c", false, "Case-sensitive hashing (shorthand)")
+
+	flag.BoolVar(&cfg.canonical, "canonical", false, "Strand-independent hashing (hash the smaller of the sequence and its reverse complement)")
+	flag.BoolVar(&cfg.stripGaps, "strip-gaps", false, "Remove gap characters ('-' and '.') before hashing")
+	flag.BoolVar(&cfg.rnaToDNA, "rna-to-dna", false, "Convert U to T before hashing")
 
 	flag.StringVar(&cfg.nameOverride, "name", "", "Override input file name in output")
 	flag.StringVar(&cfg.nameOverride, "f", "", "Override input file name in output (shorthand)")
@@ -209,8 +241,13 @@ func printUsage(w io.Writer) {
 		fmt.Fprintln(w, color.WhiteString("  Options must be placed before the file names."))
 		fmt.Fprintln(w, color.HiCyanString("\nOptions:"))
 		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-o"), color.HiMagentaString("--headersonly"), color.WhiteString("  Output only sequence headers, excluding the sequences themselves"))
-		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-H"), color.HiMagentaString("--hash <type1,type2,...>"), color.WhiteString("Hash algorithm(s): sha1 (default), sha3, md5, xxhash, xxh3, cityhash, murmur3, nthash, blake3, k12, rapidhash, rapidhash32"))
+		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-H"), color.HiMagentaString("--hash <type1,type2,...>"), color.WhiteString("Hash algorithm(s): "+strings.Join(supportedHashTypes, ", ")+" (default: "+defaultHashType+")"))
 		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-c"), color.HiMagentaString("--casesensitive"), color.WhiteString("Take into account sequence case. By default, sequences are converted to uppercase"))
+		fmt.Fprintf(w, "      %s %s\n", color.HiMagentaString("--canonical"), color.WhiteString("    Strand-independent hashing: hash the lexicographically smaller of the sequence"))
+		fmt.Fprintf(w, "      %s %s\n", "           ", color.WhiteString("    and its reverse complement (IUPAC-aware; U is treated as T)"))
+		fmt.Fprintf(w, "      %s %s\n", color.HiMagentaString("--strip-gaps"), color.WhiteString("   Remove gap characters ('-' and '.') before hashing"))
+		fmt.Fprintf(w, "      %s %s\n", color.HiMagentaString("--rna-to-dna"), color.WhiteString("   Convert U to T before hashing"))
+		fmt.Fprintf(w, "      %s\n", color.WhiteString("(--canonical, --strip-gaps and --rna-to-dna change only the hashed sequence, not the output sequence)"))
 		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-n"), color.HiMagentaString("--nofilename"), color.WhiteString("   Omit the file name from the sequence header"))
 		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-f"), color.HiMagentaString("--name <text>"), color.WhiteString("  Replace the input file's name in the header with <text>"))
 		fmt.Fprintf(w, "  %s, %s %s\n", color.HiMagentaString("-v"), color.HiMagentaString("--version"), color.WhiteString("      Print the version of the program and exit"))
@@ -260,6 +297,9 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 		hashFuncs[i] = getAppendHashFunc(hashType)
 	}
 
+	// Optional transformations of the sequence before hashing (the output sequence is not affected)
+	prep := newHashPrep(cfg)
+
 	// Disable sequence validation (any characters are allowed in sequences)
 	seq.ValidateSeq = false
 
@@ -286,7 +326,13 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 		// Strip whitespace and convert to uppercase (unless case-sensitive hashing is enabled)
 		// NB. the sequence is modified in place
 		seq := normalizeSeq(record.Seq.Seq, !cfg.caseSensitive)
-		if len(seq) == 0 {
+
+		// Sequence to hash (`seq` itself, unless gap removal, U-to-T conversion or canonicalization changes it)
+		hashSeq := seq
+		if prep != nil {
+			hashSeq = prep.apply(seq)
+		}
+		if len(hashSeq) == 0 {
 			emptyRecords++
 		}
 
@@ -298,7 +344,7 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 			header = append(header, ';')
 		}
 		for _, hashFunc := range hashFuncs {
-			header = hashFunc(header, seq)
+			header = hashFunc(header, hashSeq)
 			header = append(header, ';')
 		}
 		header = append(header, record.Name...)
@@ -330,7 +376,11 @@ func processSequences(input io.Reader, output io.Writer, cfg config) error {
 	}
 
 	if emptyRecords > 0 {
-		log.Printf("Warning: %d record(s) with empty sequence found; their hash fields are left empty", emptyRecords)
+		afterGaps := ""
+		if cfg.stripGaps {
+			afterGaps = " (after gap removal)"
+		}
+		log.Printf("Warning: %d record(s) with empty sequence%s found; their hash fields are left empty", emptyRecords, afterGaps)
 	}
 
 	return writer.Flush()
@@ -410,6 +460,139 @@ func normalizeSeqUnicode(s []byte, toUpper bool) []byte {
 	return s
 }
 
+// complement maps each byte to its complement (IUPAC-aware, case-preserving):
+// A<->T, C<->G, R<->Y, K<->M, B<->V, D<->H; S, W, N and all other bytes (e.g., gaps) map to themselves.
+// The mapping is an involution (complement[complement[c]] == c for every byte),
+// which guarantees that the canonical form of a sequence and of its reverse complement are identical.
+// U is not included here, because no involution can map U to A while also mapping A to T;
+// with --canonical, U is converted to T before complementing (see hashPrep).
+var complement = func() (t [256]byte) {
+	for i := range t {
+		t[i] = byte(i)
+	}
+	for _, pair := range []string{"AT", "CG", "RY", "KM", "BV", "DH", "at", "cg", "ry", "km", "bv", "dh"} {
+		a, b := pair[0], pair[1]
+		t[a], t[b] = b, a
+	}
+	return t
+}()
+
+// hashPrep transforms sequences before hashing (gap removal, U-to-T conversion, canonicalization).
+// The transformed sequence is written to reusable buffers, so the input (output) sequence is not modified
+// and no allocations are needed in the steady state.
+type hashPrep struct {
+	canonical bool
+	special   []byte    // bytes that are removed or replaced (empty if the sequence is not translated)
+	xlat      [256]byte // byte replacement table
+	drop      [256]bool // bytes to remove
+	buf       []byte    // buffer for the translated sequence
+	rcBuf     []byte    // buffer for the reverse complement
+}
+
+// newHashPrep returns a hashPrep for the given configuration,
+// or nil if the hashed sequence is identical to the normalized sequence
+func newHashPrep(cfg config) *hashPrep {
+	if !cfg.canonical && !cfg.stripGaps && !cfg.rnaToDNA {
+		return nil
+	}
+	p := &hashPrep{canonical: cfg.canonical}
+	for i := range p.xlat {
+		p.xlat[i] = byte(i)
+	}
+	if cfg.stripGaps {
+		p.drop['-'], p.drop['.'] = true, true
+	}
+	// Canonicalization requires U to be treated as T (see `complement`)
+	if cfg.rnaToDNA || cfg.canonical {
+		p.xlat['U'], p.xlat['u'] = 'T', 't'
+	}
+	for i := range 256 {
+		if p.drop[i] || p.xlat[i] != byte(i) {
+			p.special = append(p.special, byte(i))
+		}
+	}
+	return p
+}
+
+// apply returns the sequence to be hashed.
+// The result may alias s or the internal buffers; it is valid until the next call.
+func (p *hashPrep) apply(s []byte) []byte {
+	if len(p.special) > 0 {
+		s = p.translateSeq(s)
+	}
+	if p.canonical {
+		s = p.canonicalSeq(s)
+	}
+	return s
+}
+
+// translateSeq removes and replaces bytes according to the drop and xlat tables
+func (p *hashPrep) translateSeq(s []byte) []byte {
+	// Find the first byte to change (bytes.IndexByte is vectorized,
+	// which is faster than a table lookup per byte for the few special bytes).
+	// Fast path: nothing to change
+	i := len(s)
+	for _, c := range p.special {
+		if k := bytes.IndexByte(s[:i], c); k >= 0 {
+			i = k
+		}
+	}
+	if i == len(s) {
+		return s
+	}
+
+	buf := slices.Grow(p.buf[:0], len(s))[:len(s)]
+	n := copy(buf, s[:i])
+	for _, c := range s[i:] {
+		if !p.drop[c] {
+			buf[n] = p.xlat[c]
+			n++
+		}
+	}
+	p.buf = buf
+	return buf[:n]
+}
+
+// canonicalSeq returns the lexicographically smaller of s and its reverse complement
+func (p *hashPrep) canonicalSeq(s []byte) []byte {
+	n := len(s)
+	// Compare s with its reverse complement without building it.
+	// Since `complement` is an involution, it is enough to check the first half (incl. the middle byte):
+	// if s[i] == complement[s[n-1-i]] for all i < (n+1)/2, the sequence is its own reverse complement
+	for i := 0; i < (n+1)/2; i++ {
+		c := complement[s[n-1-i]]
+		if s[i] == c {
+			continue
+		}
+		if s[i] < c {
+			return s // forward strand is smaller
+		}
+		// The reverse complement is smaller
+		p.rcBuf = reverseComplement(slices.Grow(p.rcBuf[:0], n)[:n], s)
+		return p.rcBuf
+	}
+	return s // palindrome (sequence equals its reverse complement)
+}
+
+// reverseComplement writes the reverse complement of s to dst (len(dst) must be equal to len(s))
+// and returns dst
+func reverseComplement(dst, s []byte) []byte {
+	n := len(s)
+	dst = dst[:n]
+	i := 0
+	// 8 bytes per iteration (fixed-size subslices allow the compiler to eliminate bounds checks)
+	for ; i+8 <= n; i += 8 {
+		src := s[n-i-8 : n-i : n-i]
+		d := dst[i : i+8 : i+8]
+		d[0], d[1], d[2], d[3] = complement[src[7]], complement[src[6]], complement[src[5]], complement[src[4]]
+		d[4], d[5], d[6], d[7] = complement[src[3]], complement[src[2]], complement[src[1]], complement[src[0]]
+	}
+	for ; i < n; i++ {
+		dst[i] = complement[s[n-1-i]]
+	}
+	return dst
+}
+
 // appendHashFunc appends the hex-encoded hash of data to dst and returns the extended buffer.
 // For empty data, dst is returned unchanged.
 type appendHashFunc func(dst, data []byte) []byte
@@ -426,6 +609,13 @@ func appendHex32(dst []byte, v uint32) []byte {
 	var b [4]byte
 	binary.BigEndian.PutUint32(b[:], v)
 	return hex.AppendEncode(dst, b[:])
+}
+
+// appendXXH128 appends the XXH3 128-bit hash of data in its canonical (big-endian) form,
+// as printed by the reference implementation (`xxhsum -H2`)
+func appendXXH128(dst, data []byte) []byte {
+	hash := xxh3.Hash128(data)
+	return appendHex64(appendHex64(dst, hash.Hi), hash.Lo)
 }
 
 // getHashFunc returns a function that takes a byte slice and returns a hex string
@@ -450,6 +640,11 @@ func getAppendHashFunc(hashType string) appendHashFunc {
 			hash := sha1.Sum(data)
 			return hex.AppendEncode(dst, hash[:])
 		}
+	case "sha256":
+		f = func(dst, data []byte) []byte {
+			hash := sha256.Sum256(data)
+			return hex.AppendEncode(dst, hash[:])
+		}
 	case "sha3":
 		f = func(dst, data []byte) []byte {
 			hash := sha3.Sum512(data)
@@ -468,6 +663,8 @@ func getAppendHashFunc(hashType string) appendHashFunc {
 		f = func(dst, data []byte) []byte {
 			return appendHex64(dst, xxh3.Hash(data))
 		}
+	case "xxh128":
+		f = appendXXH128
 	case "cityhash":
 		f = func(dst, data []byte) []byte {
 			hash := city.Hash128(data)
